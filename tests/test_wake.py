@@ -40,6 +40,17 @@ class FakeRunner:
         return [c[c.index("kanban") + (3 if "--board" in c else 1)] for c in self.calls]
 
 
+DEFAULT_SETTLE_S = core.PATH_SETTLE_S
+
+
+@pytest.fixture(autouse=True)
+def _tick_count_settle(monkeypatch):
+    """Tests written for the tick-count rule (two matching sightings) run with a 0 s window so
+    back-to-back ticks still exercise that rule; the settle-window tests below restore the
+    real default and drive ``now`` explicitly (no sleeps)."""
+    monkeypatch.setattr(core, "PATH_SETTLE_S", 0.0)
+
+
 @pytest.fixture
 def env(tmp_path):
     store = core.Store(tmp_path / "w.db")
@@ -376,3 +387,130 @@ def test_unit_scope_pinned_mixed_failure():
     assert core.check(w, run) is None
     w_sys = dict(w, unit_scope="system")
     assert "finished" in core.check(w_sys, run)
+
+
+# ---------------------------------------------------------------- fix: persisted path settle window
+def _real_settle(monkeypatch):
+    monkeypatch.setattr(core, "PATH_SETTLE_S", DEFAULT_SETTLE_S)
+    return DEFAULT_SETTLE_S
+
+
+def test_default_settle_window_is_two_polls():
+    assert DEFAULT_SETTLE_S == 2 * core.POLL_S
+    assert hw._settings["path_settle_s"] == DEFAULT_SETTLE_S
+
+
+def test_path_window_shared_across_store_instances(env, monkeypatch):
+    """Two processes (separate Store objects on one DB) ticking back to back must not finish a
+    path inside the window; the first-seen time is persisted, not kept in process memory."""
+    store, kb, runner, tmp = env
+    win = _real_settle(monkeypatch)
+    f = tmp / "report.md"
+    res = core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)
+    f.write_text("final")
+    t0 = time.time()
+    a, b = core.Store(tmp / "w.db"), core.Store(tmp / "w.db")
+    assert core.tick(a, kb, now=t0) == []                     # process A: first sighting
+    seen = b.get(res["watch_id"])["path_seen"]
+    assert seen[:2] == core.path_stat(str(f)) and seen[2] == t0
+    assert core.tick(b, kb, now=t0 + 0.001) == []             # process B, a millisecond later
+    assert core.tick(a, kb, now=t0 + win - 0.5) == []         # still inside the window
+    assert b.get(res["watch_id"])["path_seen"][2] == t0       # window start never slides
+    assert "complete" not in runner.actions()
+    assert core.tick(core.Store(tmp / "w.db"), kb, now=t0 + win) == [res["watch_id"]]
+    assert runner.actions().count("complete") == 1
+
+
+def test_path_window_restarts_when_file_changes(env, monkeypatch):
+    store, kb, runner, tmp = env
+    win = _real_settle(monkeypatch)
+    f = tmp / "grow.log"
+    core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)
+    f.write_text("a")
+    t0 = time.time()
+    assert core.tick(store, kb, now=t0) == []
+    f.write_text("abc")                                        # still being written
+    assert core.tick(core.Store(tmp / "w.db"), kb, now=t0 + win + 1) == []   # new value: restart
+    assert core.tick(core.Store(tmp / "w.db"), kb, now=t0 + 2 * win) == []
+    assert len(core.tick(core.Store(tmp / "w.db"), kb, now=t0 + 2 * win + 1)) == 1
+
+
+def test_path_settle_setting_reaches_tick(env, monkeypatch):
+    store, kb, runner, tmp = env
+    _real_settle(monkeypatch)
+    f = tmp / "x"
+    core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)
+    f.write_text("x")
+    t0 = time.time()
+    assert core.tick(store, kb, now=t0, settle_s=5) == []
+    assert core.tick(store, kb, now=t0 + 4, settle_s=5) == []
+    assert len(core.tick(store, kb, now=t0 + 5, settle_s=5)) == 1
+    # plugin setting -> Watcher
+    monkeypatch.setitem(hw._settings, "path_settle_s", "7")
+    assert hw._watcher.settle_s() == 7.0
+    monkeypatch.setitem(hw._settings, "path_settle_s", "bogus")
+    assert hw._watcher.settle_s() == DEFAULT_SETTLE_S
+
+
+def test_legacy_path_seen_without_timestamp(env, monkeypatch):
+    """A watch persisted by the old code ([mtime_ns, size]) must not crash or fire at once."""
+    store, kb, runner, tmp = env
+    win = _real_settle(monkeypatch)
+    f = tmp / "old-format"
+    res = core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)
+    f.write_text("done")
+    store.set_extra(res["watch_id"], {"path_seen": core.path_stat(str(f))})  # legacy shape
+    t0 = time.time()
+    assert core.tick(store, kb, now=t0) == []                  # treated as just observed
+    assert store.get(res["watch_id"])["path_seen"] == [*core.path_stat(str(f)), t0]
+    assert core.tick(store, kb, now=t0 + win - 1) == []
+    assert len(core.tick(store, kb, now=t0 + win)) == 1
+    # garbage in path_seen is also tolerated
+    w = {"kind": "path", "target": str(f), "path_initial": None, "created_at": t0, "max_wait_s": 3600,
+         "path_seen": [1, 2, "not-a-time"]}
+    assert core.check(w, now=t0) is None and w["path_seen"][2] == t0
+
+
+def test_path_clock_backwards_restarts_window(tmp_path, monkeypatch):
+    win = _real_settle(monkeypatch)
+    f = tmp_path / "f"
+    f.write_text("x")
+    t0 = time.time()
+    w = {"kind": "path", "target": str(f), "path_initial": None, "created_at": t0 - 10,
+         "max_wait_s": 3600, "path_seen": [*core.path_stat(str(f)), t0 + 3600]}
+    assert core.check(w, now=t0) is None and w["path_seen"][2] == t0
+    assert "appeared" in core.check(w, now=t0 + win)
+
+
+# ---------------------------------------------------------------- fix: zombie pid
+def _proc_state(pid):
+    return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
+
+
+def test_zombie_pid_counts_as_exited(env):
+    """Real child that exits but is never waited on stays a zombie (Z): that is 'exited'."""
+    store, kb, runner, tmp = env
+    p = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE)
+    try:
+        res = core.register_watch(store, kb, "pid", str(p.pid), "", ORIGIN, 3600)
+        assert core.tick(store, kb) == []                       # alive
+        p.stdin.close()                                          # child exits; we do not reap it
+        deadline = time.monotonic() + 10
+        while _proc_state(p.pid) != "Z":
+            assert time.monotonic() < deadline, "child never became a zombie"
+            time.sleep(0.01)
+        assert os.path.exists(f"/proc/{p.pid}/stat")            # entry still there
+        assert core.proc_start_time(p.pid) is None
+        w = store.get(res["watch_id"])
+        assert "exited" in core.check(w)
+        assert core.tick(store, kb) == [res["watch_id"]]
+        with pytest.raises(ValueError, match="not running"):    # cannot register a zombie
+            core.validate_target("pid", str(p.pid))
+    finally:
+        p.kill(); p.wait()
+
+
+def test_live_pid_with_matching_start_keeps_watching():
+    w = {"kind": "pid", "target": str(os.getpid()), "pid_start": core.proc_start_time(os.getpid()),
+         "created_at": time.time(), "max_wait_s": 3600}
+    assert w["pid_start"] is not None and core.check(w) is None

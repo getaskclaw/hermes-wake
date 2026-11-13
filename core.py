@@ -23,6 +23,8 @@ BOARD = "hermes-wake"
 POLL_S = 15.0
 LEASE_S = 300.0          # a claim older than this is considered abandoned (process died)
 DEFAULT_MAX_WAIT_S = 24 * 3600
+PATH_SETTLE_S = 2 * POLL_S  # a path must hold the same mtime+size this long (wall clock) to fire
+EXITED_STATES = ("Z", "X", "x")  # /proc/<pid>/stat field 3: zombie / dead
 
 ORIGIN_ENV = {
     "platform": "HERMES_SESSION_PLATFORM",
@@ -147,12 +149,19 @@ def subscribe_args(task_id: str, origin: dict) -> list:
 
 # --------------------------------------------------------------------------- conditions
 def proc_start_time(pid: int) -> Optional[str]:
-    """Field 22 of /proc/<pid>/stat; guards against PID reuse. None if the pid is gone."""
+    """Field 22 of /proc/<pid>/stat; guards against PID reuse. None if the pid is gone.
+
+    A zombie (state Z) or dead (X/x) process has exited even though its /proc entry lingers
+    until the parent reaps it, so it also counts as gone.
+    """
     try:
         raw = Path(f"/proc/{pid}/stat").read_text()
     except OSError:
         return None
-    return raw.rsplit(")", 1)[1].split()[19]
+    fields = raw.rsplit(")", 1)[1].split()
+    if fields[0] in EXITED_STATES:
+        return None
+    return fields[19]
 
 
 def _warn_once(unit: str, msg: str) -> None:
@@ -216,13 +225,29 @@ def path_stat(target: str) -> Optional[list]:
     return [st.st_mtime_ns, st.st_size]
 
 
-def check(watch: dict, runner=subprocess.run, now: Optional[float] = None) -> Optional[str]:
+def _seen_since(seen, cur: list) -> Optional[float]:
+    """First-observed time if ``seen`` records the current value with a timestamp, else None."""
+    if not isinstance(seen, list) or len(seen) < 3 or seen[:2] != cur:
+        return None
+    try:
+        return float(seen[2])
+    except (TypeError, ValueError):
+        return None
+
+
+def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
+          settle_s: Optional[float] = None) -> Optional[str]:
     """Return a human outcome string when the watched work is over, else None.
 
-    Path watches may update ``watch["path_seen"]`` (persisted by ``tick``): a path fires only
-    when it is new or changed since registration and its mtime+size held still for two ticks.
+    Path watches may update ``watch["path_seen"]`` (persisted by ``tick``) to
+    ``[mtime_ns, size, first_seen]``: a path fires only when it is new or changed since
+    registration, a later tick sees the same mtime+size, and at least ``settle_s`` seconds
+    (default ``PATH_SETTLE_S``) of wall clock passed since that value was first observed.
+    The timestamp lives in the store, so ticks from several processes share one window.
+    A legacy ``[mtime_ns, size]`` entry (no timestamp) counts as observed just now.
     """
     now = time.time() if now is None else now
+    settle_s = PATH_SETTLE_S if settle_s is None else settle_s
     kind, target = watch["kind"], watch["target"]
     if kind == "pid":
         st = proc_start_time(int(target))
@@ -232,9 +257,13 @@ def check(watch: dict, runner=subprocess.run, now: Optional[float] = None) -> Op
         cur = path_stat(target)
         baseline = watch.get("path_initial")  # [mtime_ns, size] at registration, or None
         if cur is not None and cur != baseline:
-            if watch.get("path_seen") == cur:
-                return f"{target} {'changed' if baseline else 'appeared'} ({cur[1]} bytes)"
-            watch["path_seen"] = cur
+            seen = watch.get("path_seen")
+            first = _seen_since(seen, cur)
+            if first is not None and first <= now:
+                if now - first >= settle_s:
+                    return f"{target} {'changed' if baseline else 'appeared'} ({cur[1]} bytes)"
+            else:  # new value, legacy entry, or clock went backwards: (re)start the window
+                watch["path_seen"] = [*cur, now]
         else:
             watch.pop("path_seen", None)
     elif kind == "unit":
@@ -388,12 +417,13 @@ def completion_summary(w: dict, outcome: str) -> str:
             "report back in this conversation.")
 
 
-def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=None) -> list:
+def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=None,
+         settle_s: Optional[float] = None) -> list:
     """One pass. Returns the watch ids completed in this pass. Safe to run in many processes."""
     done = []
     for w in store.active(now):
         seen = w.get("path_seen")
-        outcome = check(w, runner, now)
+        outcome = check(w, runner, now, settle_s)
         if w.get("path_seen") != seen:
             store.set_extra(w["id"], {"path_seen": w.get("path_seen")})
         if outcome is None:
@@ -416,9 +446,11 @@ def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=N
 class Watcher:
     """Daemon thread that runs ``tick`` every POLL_S seconds in whatever process loaded the plugin."""
 
-    def __init__(self, store_factory, kanban_factory, interval=POLL_S, log=None):
+    def __init__(self, store_factory, kanban_factory, interval=POLL_S, log=None,
+                 settle_s: "Optional[float | Callable[[], float]]" = None):
         self.store_factory, self.kanban_factory = store_factory, kanban_factory
         self.interval, self.log = interval, log
+        self.settle_s = settle_s  # None (module default), a number, or a zero-arg callable
         self._lock = threading.Lock()
         self._thread = None
         self._stop = threading.Event()
@@ -436,7 +468,8 @@ class Watcher:
     def _loop(self):
         while not self._stop.wait(self.interval):
             try:
-                tick(self.store_factory(), self.kanban_factory(), log=self.log)
+                settle = self.settle_s() if callable(self.settle_s) else self.settle_s
+                tick(self.store_factory(), self.kanban_factory(), log=self.log, settle_s=settle)
             except Exception as exc:  # never kill the thread
                 if self.log:
                     self.log(f"hermes-wake: tick failed: {exc}")

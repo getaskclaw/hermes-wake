@@ -17,3 +17,4 @@ config_schema:
   board: {type: str, default: "hermes-wake", description: "Kanban board that holds the parked wake cards"}
   hermes_bin: {type: str, default: "", description: "Path to the hermes executable (default: hermes on PATH)"}
   terminal_hint: {type: bool, default: true, description: "Append a wake_me_when hint to terminal output that launches detached work"}
+  path_settle_s: {type: float, default: 30, description: "Seconds a watched path's mtime+size must stay unchanged (wall clock, shared across processes) before it fires"}

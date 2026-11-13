@@ -37,7 +37,15 @@ def _data_dir():
         return p
 
 
-_settings = {"board": core.BOARD, "hermes_bin": "", "terminal_hint": True}
+_settings = {"board": core.BOARD, "hermes_bin": "", "terminal_hint": True,
+             "path_settle_s": core.PATH_SETTLE_S}
+
+
+def _settle_s():
+    try:
+        return max(0.0, float(_settings["path_settle_s"]))
+    except (TypeError, ValueError):
+        return core.PATH_SETTLE_S
 
 
 def _store():
@@ -48,7 +56,7 @@ def _kanban():
     return core.KanbanCLI(board=_settings["board"], hermes=core.hermes_cmd(_settings["hermes_bin"]))
 
 
-_watcher = core.Watcher(_store, _kanban, log=logger.warning)
+_watcher = core.Watcher(_store, _kanban, log=logger.warning, settle_s=_settle_s)
 
 WAKE_ME_WHEN = {
     "name": "wake_me_when",
@@ -168,7 +176,7 @@ def terminal_hint(command="", output="", returncode=None, **_kw):
 
 
 def register(ctx):
-    for key in ("board", "hermes_bin", "terminal_hint"):
+    for key in ("board", "hermes_bin", "terminal_hint", "path_settle_s"):
         try:
             val = ctx.get_config(key, default=_settings[key])
         except Exception:

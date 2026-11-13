@@ -52,8 +52,8 @@ needs code that keeps running between turns, which is what this plugin adds.
    watches every 15 s. Because the gateway loads the plugin at boot, watches
    survive a gateway restart.
 4. When the unit becomes inactive or failed (or is unloaded), the pid exits, the path
-   is created (or changed, if it already existed at registration) and its size has
-   held still for two polls, or
+   is created (or changed, if it already existed at registration) and its mtime and
+   size have held still for `path_settle_s` seconds (default 30 s, two polls), or
    `max_wait_hours` runs out, the watcher atomically claims the watch and runs
    `hermes kanban complete <id>`. The gateway's built-in kanban notifier then wakes
    the subscribed session.
@@ -65,6 +65,16 @@ If `systemctl` fails, times out, or prints nothing usable, the unit state counts
 unknown and the watch keeps waiting (a warning is logged once per unit). Only a
 successful `systemctl show` reporting `LoadState=not-found` or `ActiveState=inactive|failed`
 ends a unit watch.
+
+A pid watch ends when `/proc/<pid>/stat` is gone, shows state `Z` (zombie: exited
+but not yet reaped by its parent) or `X`, or its start time no longer matches the one
+recorded at registration (the pid was reused).
+
+The path settle window is measured in wall-clock time from when the current mtime+size
+was first observed, and that timestamp is stored with the watch in SQLite. Several
+Hermes processes ticking the same watch therefore share one window: back-to-back ticks
+from different processes cannot declare a file "stable" within milliseconds. Watches
+saved by an older version (no timestamp) restart their window on the next tick.
 
 Tools: `wake_me_when`, and `wake_list` (list or cancel pending watches). `wake_list`
 only shows and cancels watches registered from the current chat (same platform,
@@ -120,6 +130,7 @@ boundary: the agent declares the scope itself.
 | `board` | `hermes-wake` | kanban board for parked cards |
 | `hermes_bin` | `""` | hermes executable; default `hermes` on PATH |
 | `terminal_hint` | `true` | add the hint after detached terminal commands |
+| `path_settle_s` | `30` | seconds a watched path's mtime+size must stay unchanged before it fires (2 × the 15 s poll) |
 
 ## Disclosure
 
