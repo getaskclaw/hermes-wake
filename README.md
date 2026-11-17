@@ -75,6 +75,30 @@ Hook: `transform_terminal_output`. When a terminal command contains `systemd-run
 output that suggests `wake_me_when`. The output itself is never changed. Turn it
 off with `terminal_hint: false`.
 
+## Recipe: keep work in the room it belongs to
+
+hermes-wake brings the result back to the chat where the watch was registered. If the
+agent starts a job in the wrong room, every wake for it lands there too. A cheap guard
+is to check the room inside your own launch script when it runs, rather than trying
+to parse the agent's shell commands (quoting, globs and `$()` make that an endless
+game). Hermes exports the session origin to terminal commands, so the script can read it:
+
+```bash
+# top of a launch script, e.g. ~/bin/launch-job.sh
+room="${HERMES_SESSION_PLATFORM}:${HERMES_SESSION_CHAT_ID}"
+case "$HERMES_SESSION_PLATFORM" in ""|cli|local|cron) ;;   # not a chat: allow
+  *) allowed=$(jq -r --arg r "$room" '.[$r].scopes // [] | join(" ")' ~/.hermes/room-scopes.json 2>/dev/null)
+     if [ -n "$allowed" ] && [[ " $allowed " != *" ${ROOM_SCOPE:-} "* ]]; then
+       echo "refused: ROOM_SCOPE='${ROOM_SCOPE:-}' is not handled in this room" >&2; exit 3
+     fi ;;
+esac
+```
+
+`~/.hermes/room-scopes.json` maps `"<platform>:<chat_id>"` to `{"scopes": ["..."]}`;
+unregistered rooms are allowed. The agent then launches with `ROOM_SCOPE=<project>`.
+This is a guard against slips (forgetting which room you are in), not a security
+boundary: the agent declares the scope itself.
+
 ## Requirements and limits
 
 - The wake is delivered by a running messaging gateway with `kanban.notify_in_gateway`
