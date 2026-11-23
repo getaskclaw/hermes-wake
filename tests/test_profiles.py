@@ -418,6 +418,27 @@ def test_unusable_data_dir_never_falls_back_to_another_profiles_watches(hermes, 
     assert not (tmp_path / ".hermes").exists()
 
 
+def test_own_profile_with_broken_storage_never_reaches_the_default_homes_watches(hermes, load, tmp_path, monkeypatch):
+    """The process itself runs as p1; ~/.hermes, where a fallback would look, has a watch of this chat."""
+    mod = load("own")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    default = hermes.default = tmp_path / ".hermes"
+    wid = park(mod, None, hermes, tmp_path / "f")["watch_id"]
+    hermes.default = p1 = hermes.profile("p1")
+    (p1 / "plugin-data").write_text("not a directory")
+    monkeypatch.setattr(mod, "_getenv", lambda n, d="": {"HERMES_SESSION_PLATFORM": "matrix",
+                                                        "HERMES_SESSION_CHAT_ID": "!room"}.get(n, d))
+    for call in (lambda: mod.wake_list({}), lambda: mod.wake_list({"cancel": wid}),
+                 lambda: mod.wake_me_when({"path": str(tmp_path / "g")})):
+        try:
+            out = json.loads(call())
+        except OSError:                                      # raised or returned: an error, never an answer
+            continue
+        assert not out["ok"] and "plugin-data" in out["error"]
+    with sqlite3.connect(hermes.db(default)) as c:
+        assert list(c.execute("SELECT id, state, outcome FROM watches")) == [(wid, "pending", None)]
+
+
 @pytest.mark.parametrize("session_profile,home,want", [
     ("", "p1", "p1"),                # served profile, session names none: the process's name would be wrong
     ("p1", "p1", "p1"),
@@ -443,7 +464,12 @@ def test_subscription_carries_the_profile_of_the_session(hermes, load, tmp_path,
     assert (args[args.index("--notifier-profile") + 1] if "--notifier-profile" in args else None) == want
 
 
-def test_kanban_children_keep_the_process_home(hermes):
+@pytest.mark.parametrize("kanban_home", ["", "elsewhere"], ids=["default-root", "HERMES_KANBAN_HOME"])
+def test_kanban_children_keep_the_process_home(hermes, tmp_path, monkeypatch, kanban_home):
     """The board is found from the process environment, so every profile reaches the same one."""
+    monkeypatch.setenv("HERMES_HOME", str(hermes.default))
+    monkeypatch.setenv("HERMES_KANBAN_HOME", kanban_home and str(tmp_path / kanban_home))
+    own = core.board_home()
     with hermes.scope(hermes.profile("p1")):
-        assert core.child_env().get("HERMES_HOME") == os.environ.get("HERMES_HOME")
+        env = core.child_env()                               # a child has no override, only this
+        assert core.board_home() == own == os.path.realpath(env["HERMES_KANBAN_HOME"] or env["HERMES_HOME"])

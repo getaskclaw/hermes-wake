@@ -148,6 +148,8 @@ boundary: the agent declares the scope itself.
 - If a process stalls in the pass in which a path's settle window is opened (by itself or
   by another process), and meanwhile the file changes and is then restored with exactly the
   same mtime and size, the window can be satisfied early (known, accepted).
+- A path is looked at once more right after the claim; a write between that verdict and the
+  delivery of the wake cannot be ruled out.
 - The watcher runs only while some Hermes process with the plugin loaded is alive,
   normally the gateway. If no such process is running, the completion is late, not
   lost: it fires on the next start.

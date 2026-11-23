@@ -495,10 +495,6 @@ def test_path_clock_backwards_restarts_window(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------- fix: zombie pid
-def _proc_state(pid):
-    return open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0]
-
-
 def test_zombie_pid_counts_as_exited(env):
     """Real child that exits but is never waited on stays a zombie (Z): that is 'exited'."""
     store, kb, runner, tmp = env
@@ -507,10 +503,7 @@ def test_zombie_pid_counts_as_exited(env):
         res = core.register_watch(store, kb, "pid", str(p.pid), "", ORIGIN, 3600)
         assert core.tick(store, kb) == []                       # alive
         p.stdin.close()                                          # child exits; we do not reap it
-        deadline = time.monotonic() + 10
-        while _proc_state(p.pid) != "Z":
-            assert time.monotonic() < deadline, "child never became a zombie"
-            time.sleep(0.01)
+        os.waitid(os.P_PID, p.pid, os.WEXITED | os.WNOWAIT)      # it has exited; left unreaped
         assert os.path.exists(f"/proc/{p.pid}/stat")            # entry still there
         assert core.proc_start_time(p.pid) is None
         w = store.get(res["watch_id"])
@@ -674,6 +667,50 @@ def test_stall_after_the_stat_does_not_count_as_settled(race, monkeypatch):
     clock[0] = T0 + 1
     race.interleave(after=stall)
     assert race.real_clock_tick() == []         # value was seen for 1 s only
+
+
+# ---------------------------------------------------------------- fix r3: the file moves during the claim
+def _at_claim(monkeypatch, act):
+    """Run ``act`` once, as the next claim is taken: after the verdict, before ``complete``."""
+    real = core.Store.claim
+
+    def claim(self, *a, **kw):
+        monkeypatch.setattr(core.Store, "claim", real)
+        act()
+        return real(self, *a, **kw)
+    monkeypatch.setattr(core.Store, "claim", claim)
+
+
+def _released(store, race):
+    w = store.get(race.wid)
+    return (w["state"], w["claimed_at"], w["attempts"]) == ("pending", None, 1) and \
+        "changed while the watch was being claimed" in w["last_error"]
+
+
+@pytest.mark.parametrize("text,mtime", [("new content", 1000), ("new", 2000)], ids=["size", "mtime"])
+def test_rewrite_during_the_claim_is_not_completed(race, env, monkeypatch, text, mtime):
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    _at_claim(monkeypatch, lambda: _write(race.f, text, mtime))
+    assert race.tick(30) == []
+    assert _released(env[0], race) and "complete" not in race.runner.actions()
+    assert race.tick(31) == [] and race.start() == T0 + 31     # a full window for the new content
+    assert race.tick(60) == []
+    assert race.tick(61) == [race.wid]
+    assert race.tick(62) == [] and race.runner.actions().count("complete") == 1
+    assert f"({len(text)} bytes)" in env[0].get(race.wid)["outcome"]
+
+
+def test_file_removed_during_the_claim_is_not_completed(race, env, monkeypatch):
+    race.f.write_text("old")
+    assert race.tick(0) == []
+    _at_claim(monkeypatch, race.f.unlink)
+    assert race.tick(30) == []
+    assert _released(env[0], race) and "complete" not in race.runner.actions()
+    assert race.tick(31) == [] and race.start() is None
+    race.f.write_text("back")
+    assert race.tick(40) == [] and race.tick(69) == []
+    assert race.tick(70) == [race.wid] and race.runner.actions().count("complete") == 1
 
 
 # ---------------------------------------------------------------- fix r1: damaged path_seen

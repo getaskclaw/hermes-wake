@@ -348,8 +348,9 @@ def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
     A legacy ``[mtime_ns, size]`` entry or an invalid timestamp counts as observed just now.
 
     The clock is read on both sides of the stat: a window starts no earlier than the stat that
-    opened it, and is judged by a time no later than the stat that closes it, so a process that
-    stalls around the stat can only make the window longer. ``watch["path_settled"]`` is set
+    opened it, and is judged by a time no later than the stat that closes it. A stall around the
+    stat is therefore not itself counted as time held still, but one in the pass that opens the
+    window can still shorten it in one case (README, limits). ``watch["path_settled"]`` is set
     when the outcome rests on the stored window start (``tick`` then guards the claim with it).
     """
     fixed = now
@@ -583,6 +584,10 @@ def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=N
         if not store.claim(w["id"], w["state"], w["claimed_at"], claimed_at,
                            extra=w["_extra"] if w.get("path_settled") else None):
             continue          # another process got it first, or restarted the window
+        # The claim may have waited for the database: the file must still be what was judged.
+        if w.get("path_settled") and path_stat(w["target"]) != w["path_seen"][:2]:
+            store.release(w["id"], f"{w['target']} changed while the watch was being claimed", claimed_at)
+            continue
         warning = None
         try:
             kanban.complete(w["task_id"], completion_summary(w, outcome),

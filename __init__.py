@@ -27,16 +27,13 @@ except Exception:  # pragma: no cover - outside a Hermes install
 
 
 def _data_dir():
+    """This home's data dir. No fallback: any other directory may hold another profile's watches."""
     try:
         from plugins.plugin_storage import plugin_data_dir
-        return plugin_data_dir(PLUGIN)
-    except Exception:  # pragma: no cover
-        if core.current_home() != core.process_home():
-            raise  # a served profile must never fall back to another profile's watches
-        from pathlib import Path
-        p = Path(os.path.expanduser("~/.hermes/plugin-data")) / PLUGIN
-        p.mkdir(parents=True, exist_ok=True)
-        return p
+    except ImportError as exc:
+        raise RuntimeError("hermes-wake: no watch storage, this Python cannot import "
+                           f"plugins.plugin_storage from Hermes ({exc})") from exc
+    return plugin_data_dir(PLUGIN)
 
 
 _DEFAULTS = {"board": core.BOARD, "hermes_bin": "", "terminal_hint": True,
