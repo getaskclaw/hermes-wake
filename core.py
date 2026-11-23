@@ -586,6 +586,8 @@ def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=N
             continue          # another process got it first, or restarted the window
         # The claim may have waited for the database: the file must still be what was judged.
         if w.get("path_settled") and path_stat(w["target"]) != w["path_seen"][:2]:
+            # Before anyone can claim again: the old window is void even if the old value comes back.
+            store.set_extra(w["id"], {"path_seen": None, "path_rev": uuid.uuid4().hex}, expected=w["_extra"])
             store.release(w["id"], f"{w['target']} changed while the watch was being claimed", claimed_at)
             continue
         warning = None

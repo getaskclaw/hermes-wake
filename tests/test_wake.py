@@ -713,6 +713,80 @@ def test_file_removed_during_the_claim_is_not_completed(race, env, monkeypatch):
     assert race.tick(70) == [race.wid] and race.runner.actions().count("complete") == 1
 
 
+def test_rewrite_during_the_claim_then_exact_restore_needs_a_new_window(race, env, monkeypatch):
+    store = env[0]
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    before = json.loads(store.get(race.wid)["_extra"])
+    _at_claim(monkeypatch, lambda: _write(race.f, "other content", 2000))
+    assert race.tick(30) == []
+    assert _released(store, race) and race.start() is None
+    after = json.loads(store.get(race.wid)["_extra"])
+    assert after.pop("path_rev") != before.pop("path_rev")
+    assert after == {**before, "path_seen": None}              # the rest of extra is kept
+    _write(race.f, "old", 1000)                                # same mtime+size, before the next tick
+    assert race.tick(31) == [] and race.start() == T0 + 31
+    assert race.tick(45) == [] and race.tick(60) == []
+    assert race.tick(61) == [race.wid]
+    assert race.tick(62) == [] and race.runner.actions().count("complete") == 1
+
+
+def test_old_window_is_void_before_the_watch_is_released(race, env, monkeypatch):
+    """Another process ticks right after our release, and finds the old value restored."""
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    _at_claim(monkeypatch, lambda: _write(race.f, "other content", 2000))
+    real = core.Store.release
+
+    def release(self, *a, **kw):
+        monkeypatch.setattr(core.Store, "release", real)
+        assert real(self, *a, **kw)
+        _write(race.f, "old", 1000)
+        assert race.tick(30) == []
+        return True
+    monkeypatch.setattr(core.Store, "release", release)
+    assert race.tick(30) == []
+    assert core.Store.release is real and _released(env[0], race) and race.start() == T0 + 30
+    assert race.tick(59) == []
+    assert race.tick(60) == [race.wid]
+    assert race.tick(61) == [] and race.runner.actions().count("complete") == 1
+
+
+def test_lease_taken_over_during_the_second_look_leaves_the_row_alone(race, env, monkeypatch):
+    """We stall in the second look past our lease; another process saw the change and claimed it."""
+    store = env[0]
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    taken = []
+
+    def other_process():
+        assert race.tick(331) == [] and race.start() == T0 + 331   # our lease is over: a new window
+        w = store.get(race.wid)
+        assert store.claim(race.wid, "claimed", T0 + 30, T0 + 361, extra=w["_extra"])
+        taken.append(store.get(race.wid))                          # it is now in ``complete``
+
+    def at_claim():
+        _write(race.f, "other content", 2000)
+        race.interleave(before=other_process)                      # the next stat is the second look
+    _at_claim(monkeypatch, at_claim)
+    assert race.tick(30) == []
+    assert [store.get(race.wid)] == taken and "complete" not in race.runner.actions()
+    assert store.finish(race.wid, "by the other process", T0 + 361)
+
+
+@pytest.mark.parametrize("existing", [True, False], ids=["being-written", "absent"])
+def test_give_up_is_not_held_back_by_a_change_during_the_claim(race, env, monkeypatch, existing):
+    if existing:
+        _write(race.f, "old", 1000)
+        assert race.tick(3590) == [] and race.start() == T0 + 3590
+    _at_claim(monkeypatch, lambda: _write(race.f, "other content", 2000))
+    assert race.tick(3601) == [race.wid]
+    w = env[0].get(race.wid)
+    assert race.f.read_text() == "other content" and "gave up" in w["outcome"]
+    assert (w["state"], w["attempts"], w["last_error"]) == ("done", 0, None)
+    assert race.tick(3602) == [] and race.runner.actions().count("complete") == 1
+
+
 # ---------------------------------------------------------------- fix r1: damaged path_seen
 BAD_STARTS = ["123", "abc", "", None, True, False, 0, 0.0, -1, -1e12, float("-inf"), float("inf"),
               float("nan"), 10 ** 400, -10 ** 400, [1], {"t": 1}]
