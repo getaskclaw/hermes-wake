@@ -74,7 +74,10 @@ The path settle window is measured in wall-clock time from when the current mtim
 was first observed, and that timestamp is stored with the watch in SQLite. Several
 Hermes processes ticking the same watch therefore share one window: back-to-back ticks
 from different processes cannot declare a file "stable" within milliseconds. Watches
-saved by an older version (no timestamp) restart their window on the next tick.
+saved by an older version (no timestamp), or with a damaged timestamp, restart their
+window on the next tick. A process that stalls mid-tick cannot overwrite a window start
+another process stored in the meantime, nor complete the watch from an outdated one.
+If the system clock jumps forward, the window can be satisfied early.
 
 Tools: `wake_me_when`, and `wake_list` (list or cancel pending watches). `wake_list`
 only shows and cancels watches registered from the current chat (same platform,
@@ -130,7 +133,7 @@ boundary: the agent declares the scope itself.
 | `board` | `hermes-wake` | kanban board for parked cards |
 | `hermes_bin` | `""` | hermes executable; default `hermes` on PATH |
 | `terminal_hint` | `true` | add the hint after detached terminal commands |
-| `path_settle_s` | `30` | seconds a watched path's mtime+size must stay unchanged before it fires (2 × the 15 s poll) |
+| `path_settle_s` | `30` | seconds a watched path's mtime+size must stay unchanged before it fires (2 × the 15 s poll). Must be a finite number ≥ 0; `0` means two matching observations are enough. A negative, NaN, infinite, boolean or non-numeric value is replaced by the default, with one warning per process |
 
 ## Disclosure
 

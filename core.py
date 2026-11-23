@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -225,14 +226,23 @@ def path_stat(target: str) -> Optional[list]:
     return [st.st_mtime_ns, st.st_size]
 
 
-def _seen_since(seen, cur: list) -> Optional[float]:
-    """First-observed time if ``seen`` records the current value with a timestamp, else None."""
-    if not isinstance(seen, list) or len(seen) < 3 or seen[:2] != cur:
+def finite_number(v) -> Optional[float]:
+    """``v`` as a float if it is a real, finite int/float (not a bool), else None."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
-        return float(seen[2])
-    except (TypeError, ValueError):
+        f = float(v)
+    except OverflowError:  # int too large for a float
         return None
+    return f if math.isfinite(f) else None
+
+
+def _seen_since(seen, cur: list) -> Optional[float]:
+    """First-observed time if ``seen`` records the current value with a valid timestamp, else None."""
+    if not isinstance(seen, list) or len(seen) < 3 or seen[:2] != cur:
+        return None
+    first = finite_number(seen[2])
+    return first if first is not None and first > 0 else None
 
 
 def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
@@ -244,9 +254,16 @@ def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
     registration, a later tick sees the same mtime+size, and at least ``settle_s`` seconds
     (default ``PATH_SETTLE_S``) of wall clock passed since that value was first observed.
     The timestamp lives in the store, so ticks from several processes share one window.
-    A legacy ``[mtime_ns, size]`` entry (no timestamp) counts as observed just now.
+    A legacy ``[mtime_ns, size]`` entry or an invalid timestamp counts as observed just now.
+
+    The clock is read on both sides of the stat: a window starts no earlier than the stat that
+    opened it, and is judged by a time no later than the stat that closes it, so a process that
+    stalls around the stat can only make the window longer. ``watch["path_settled"]`` is set
+    when the outcome rests on the stored window start (``tick`` then guards the claim with it).
     """
-    now = time.time() if now is None else now
+    fixed = now
+    clock = time.time if fixed is None else lambda: fixed
+    now = clock()
     settle_s = PATH_SETTLE_S if settle_s is None else settle_s
     kind, target = watch["kind"], watch["target"]
     if kind == "pid":
@@ -255,15 +272,17 @@ def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
             return f"process {target} exited"
     elif kind == "path":
         cur = path_stat(target)
+        observed = clock()
         baseline = watch.get("path_initial")  # [mtime_ns, size] at registration, or None
         if cur is not None and cur != baseline:
             seen = watch.get("path_seen")
             first = _seen_since(seen, cur)
             if first is not None and first <= now:
                 if now - first >= settle_s:
+                    watch["path_settled"] = True
                     return f"{target} {'changed' if baseline else 'appeared'} ({cur[1]} bytes)"
-            else:  # new value, legacy entry, or clock went backwards: (re)start the window
-                watch["path_seen"] = [*cur, now]
+            else:  # new value, legacy/invalid entry, or clock went backwards: (re)start the window
+                watch["path_seen"] = [*cur, observed]
         else:
             watch.pop("path_seen", None)
     elif kind == "unit":
@@ -333,14 +352,22 @@ class Store:
         with self._conn() as c:
             c.execute("UPDATE watches SET task_id=? WHERE id=?", (task_id, wid))
 
-    def set_extra(self, wid, updates: dict):
+    def set_extra(self, wid, updates: dict, expected: Optional[str] = None) -> bool:
+        """Merge ``updates`` into ``extra`` by compare-and-set; False if nothing was written.
+
+        ``expected`` is the raw ``extra`` text the caller read (``row["_extra"]``); if another
+        process has changed it since, the write is dropped. Default: the text read just now.
+        """
         with self._conn() as c:
-            r = c.execute("SELECT extra FROM watches WHERE id=?", (wid,)).fetchone()
-            if r is None:
-                return
-            extra = json.loads(r["extra"] or "{}")
+            if expected is None:
+                r = c.execute("SELECT extra FROM watches WHERE id=?", (wid,)).fetchone()
+                if r is None:
+                    return False
+                expected = r["extra"]
+            extra = json.loads(expected or "{}")
             extra.update(updates)
-            c.execute("UPDATE watches SET extra=? WHERE id=?", (json.dumps(extra), wid))
+            return c.execute("UPDATE watches SET extra=? WHERE id=? AND extra=?",
+                             (json.dumps(extra), wid, expected)).rowcount == 1
 
     def delete(self, wid):
         with self._conn() as c:
@@ -364,11 +391,13 @@ class Store:
         with self._conn() as c:
             return [_row(r) for r in c.execute(q + " ORDER BY created_at").fetchall()]
 
-    def claim(self, wid, prev_state, prev_claimed_at, now=None) -> bool:
+    def claim(self, wid, prev_state, prev_claimed_at, now=None, extra: Optional[str] = None) -> bool:
+        """Atomic claim. With ``extra``, also require the stored raw ``extra`` to still equal it."""
         now = time.time() if now is None else now
         with self._conn() as c:
             cur = c.execute("UPDATE watches SET state='claimed', claimed_at=? WHERE id=? AND state=? "
-                            "AND claimed_at IS ?", (now, wid, prev_state, prev_claimed_at))
+                            "AND claimed_at IS ? AND (? IS NULL OR extra=?)",
+                            (now, wid, prev_state, prev_claimed_at, extra, extra))
             return cur.rowcount == 1
 
     def finish(self, wid, outcome):
@@ -389,7 +418,9 @@ class Store:
 def _row(r) -> dict:
     d = dict(r)
     d["origin"] = json.loads(d["origin"])
-    d.update(json.loads(d.pop("extra") or "{}"))
+    raw = d.pop("extra")
+    d.update(json.loads(raw or "{}"))
+    d["_extra"] = raw  # exact stored text, for compare-and-set
     return d
 
 
@@ -425,11 +456,16 @@ def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=N
         seen = w.get("path_seen")
         outcome = check(w, runner, now, settle_s)
         if w.get("path_seen") != seen:
-            store.set_extra(w["id"], {"path_seen": w.get("path_seen")})
+            # Dropped if another process stored a newer observation since our read; the next
+            # tick looks again. path_rev makes every write unique, so A -> B -> A is noticed.
+            store.set_extra(w["id"], {"path_seen": w.get("path_seen"), "path_rev": uuid.uuid4().hex},
+                            expected=w["_extra"])
         if outcome is None:
             continue
-        if not store.claim(w["id"], w["state"], w["claimed_at"], now):
-            continue          # another process got it first
+        # A settled path is claimed only while the window start it was judged by is still stored.
+        if not store.claim(w["id"], w["state"], w["claimed_at"], now,
+                           extra=w["_extra"] if w.get("path_settled") else None):
+            continue          # another process got it first, or restarted the window
         try:
             kanban.complete(w["task_id"], completion_summary(w, outcome),
                             {"hermes_wake": w["id"], "kind": w["kind"], "target": w["target"]})

@@ -42,10 +42,20 @@ _settings = {"board": core.BOARD, "hermes_bin": "", "terminal_hint": True,
 
 
 def _settle_s():
-    try:
-        return max(0.0, float(_settings["path_settle_s"]))
-    except (TypeError, ValueError):
-        return core.PATH_SETTLE_S
+    """The ``path_settle_s`` setting; anything but a finite number >= 0 falls back to the default."""
+    val = _settings["path_settle_s"]
+    if isinstance(val, str):
+        try:
+            val = float(val)
+        except ValueError:
+            val = None
+    val = core.finite_number(val)
+    if val is not None and val >= 0:
+        return val
+    core._warn_once(("setting", "path_settle_s"),
+                    "path_settle_s must be a finite number of seconds >= 0; "
+                    f"using the default {core.PATH_SETTLE_S:g}")
+    return core.PATH_SETTLE_S
 
 
 def _store():

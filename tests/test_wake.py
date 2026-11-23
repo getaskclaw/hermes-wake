@@ -2,6 +2,7 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from types import SimpleNamespace
 
@@ -43,12 +44,15 @@ class FakeRunner:
 DEFAULT_SETTLE_S = core.PATH_SETTLE_S
 
 
-@pytest.fixture(autouse=True)
+@pytest.fixture
 def _tick_count_settle(monkeypatch):
-    """Tests written for the tick-count rule (two matching sightings) run with a 0 s window so
-    back-to-back ticks still exercise that rule; the settle-window tests below restore the
-    real default and drive ``now`` explicitly (no sleeps)."""
+    """Opt-in: tests written for the tick-count rule (two matching sightings) run with a 0 s
+    window so back-to-back ticks still exercise that rule. Everything else runs with the real
+    default and drives ``now`` explicitly (no sleeps)."""
     monkeypatch.setattr(core, "PATH_SETTLE_S", 0.0)
+
+
+tick_count_rule = pytest.mark.usefixtures("_tick_count_settle")
 
 
 @pytest.fixture
@@ -77,6 +81,7 @@ def test_origin_capture_and_wakeable():
     assert not core.origin_is_wakeable({"platform": "telegram"})
 
 
+@tick_count_rule
 def test_path_watch_full_cycle_is_idempotent(env):
     store, kb, runner, tmp = env
     target = tmp / "out.md"
@@ -108,6 +113,7 @@ def test_concurrent_claim_only_one_wins(env):
     assert not store.claim(w["id"], "pending", None)
 
 
+@tick_count_rule
 def test_failed_complete_is_retried(env):
     store, kb, runner, tmp = env
     runner.fail_complete = 1
@@ -120,6 +126,7 @@ def test_failed_complete_is_retried(env):
     assert runner.actions().count("complete") == 2
 
 
+@tick_count_rule
 def test_stale_claim_is_recovered(env):
     store, kb, runner, tmp = env
     core.register_watch(store, kb, "path", str(tmp / "f"), "", ORIGIN, 3600)
@@ -236,6 +243,7 @@ def test_register_uses_public_ctx(monkeypatch):
     assert seen == {"tools": ["wake_me_when", "wake_list"], "hooks": ["transform_terminal_output"]}
 
 
+@tick_count_rule
 def test_watcher_thread_ticks(env, monkeypatch):
     store, kb, runner, tmp = env
     core.register_watch(store, kb, "path", str(tmp / "f"), "", ORIGIN, 3600)
@@ -301,6 +309,7 @@ def test_unit_unknown_tick_does_not_complete(env):
 
 
 # ---------------------------------------------------------------- hardening: path freshness
+@tick_count_rule
 def test_stale_preexisting_path_does_not_fire(env):
     store, kb, runner, tmp = env
     f = tmp / "old.md"
@@ -315,6 +324,7 @@ def test_stale_preexisting_path_does_not_fire(env):
     assert len(core.tick(store, kb)) == 1
 
 
+@tick_count_rule
 def test_path_waits_for_size_to_settle(env):
     store, kb, runner, tmp = env
     f = tmp / "grow.log"
@@ -342,6 +352,7 @@ def _as_chat(monkeypatch, chat, thread=""):
     monkeypatch.setattr(hw, "_getenv", lambda n, d="": m.get(n, d))
 
 
+@tick_count_rule
 def test_wake_list_scoped_and_cancel_archives(env, monkeypatch):
     store, kb, runner, tmp = env
     monkeypatch.setattr(hw, "_kanban", lambda: kb)
@@ -514,3 +525,289 @@ def test_live_pid_with_matching_start_keeps_watching():
     w = {"kind": "pid", "target": str(os.getpid()), "pid_start": core.proc_start_time(os.getpid()),
          "created_at": time.time(), "max_wait_s": 3600}
     assert w["pid_start"] is not None and core.check(w) is None
+
+
+# ---------------------------------------------------------------- fix r1: stale observers
+T0 = 1_800_000_000.0
+
+
+def _write(f, text, mtime):
+    """Write with a pinned mtime, so a value can be restored exactly."""
+    f.write_text(text)
+    os.utime(f, (mtime, mtime))
+
+
+@pytest.fixture
+def race(env, monkeypatch):
+    """A registered path watch plus ``interleave``: run ``before``/``after`` around the next stat,
+    i.e. while that tick holds its snapshot but has not written or claimed anything yet."""
+    store, kb, runner, tmp = env
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: T0))
+    f = tmp / "race"
+    wid = core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)["watch_id"]
+    real = core.path_stat
+
+    def interleave(before=None, after=None):
+        def stat(p):
+            monkeypatch.setattr(core, "path_stat", real)
+            if before:
+                before()
+            cur = real(p)
+            if after:
+                after()
+            return cur
+        monkeypatch.setattr(core, "path_stat", stat)
+
+    return SimpleNamespace(
+        f=f, wid=wid, runner=runner, interleave=interleave,
+        tick=lambda n: core.tick(core.Store(tmp / "w.db"), kb, now=T0 + n),
+        start=lambda: (store.get(wid).get("path_seen") or [None] * 3)[2],
+        real_clock_tick=lambda: core.tick(core.Store(tmp / "w.db"), kb))
+
+
+def test_stale_observer_cannot_backdate_a_new_window(race):
+    race.f.write_text("a")
+
+    def other_process():
+        race.f.write_text("abcdef")
+        assert race.tick(20) == []
+    race.interleave(before=other_process)
+    assert race.tick(0) == []                   # old now + old snapshot, resumes after the change
+    assert race.start() == T0 + 20
+    assert race.tick(30) == []
+    assert race.tick(49) == []
+    assert race.tick(50) == [race.wid]
+
+
+def test_stale_observer_cannot_wipe_a_new_window(race):
+    """A saw the file missing, then stalled; B stored a start for the new file."""
+    race.f.write_text("a")
+    assert race.tick(0) == []
+    race.f.unlink()
+
+    def other_process():
+        race.f.write_text("abcdef")
+        assert race.tick(20) == []
+    race.interleave(after=other_process)
+    assert race.tick(10) == []
+    assert race.start() == T0 + 20
+    assert race.tick(49) == []
+    assert race.tick(50) == [race.wid]
+
+
+def test_stale_verdict_cannot_claim_after_change_and_restore(race):
+    """A judged the old window complete, then stalled; B saw a change and the restored value."""
+    _write(race.f, "one", 1000)
+    assert race.tick(0) == []
+
+    def other_process():
+        _write(race.f, "three", 2000)
+        assert race.tick(20) == []
+        _write(race.f, "one", 1000)             # same mtime+size as A's window
+        assert race.tick(25) == []
+    race.interleave(after=other_process)
+    assert race.tick(30) == []
+    assert "complete" not in race.runner.actions()
+    assert race.start() == T0 + 25
+    assert race.tick(54) == []
+    assert race.tick(55) == [race.wid]
+    assert race.runner.actions().count("complete") == 1
+
+
+def test_stale_start_write_dropped_after_store_returns_to_same_value(race):
+    """Stored path_seen goes null -> set -> null while A stalls: A must still notice."""
+    _write(race.f, "one", 1000)
+    assert race.tick(0) == []
+    race.f.unlink()
+    assert race.tick(5) == []                   # stored: null
+    _write(race.f, "one", 1000)
+
+    def other_process():
+        assert race.tick(20) == []
+        race.f.unlink()
+        assert race.tick(25) == []              # stored: null again
+        _write(race.f, "one", 1000)
+    race.interleave(after=other_process)
+    assert race.tick(10) == []
+    assert race.start() is None
+    assert race.tick(40) == []                  # 30 s after A's dropped start
+    assert race.tick(69) == []
+    assert race.tick(70) == [race.wid]
+
+
+def test_lost_write_does_not_hold_back_the_give_up(race):
+    race.f.write_text("a")
+
+    def other_process():
+        race.f.write_text("abcdef")
+        assert race.tick(20) == []
+    race.interleave(before=other_process)
+    assert race.tick(3601) == [race.wid]
+
+
+def test_window_start_is_not_earlier_than_the_stat(race, monkeypatch):
+    clock = [T0]
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: clock[0]))
+
+    def stall():
+        clock[0] += 20
+        race.f.write_text("late")
+    race.interleave(before=stall)
+    assert race.real_clock_tick() == []
+    assert race.start() == T0 + 20
+    clock[0] = T0 + 49
+    assert race.real_clock_tick() == []
+    clock[0] = T0 + 50
+    assert race.real_clock_tick() == [race.wid]
+
+
+def test_stall_after_the_stat_does_not_count_as_settled(race, monkeypatch):
+    clock = [T0]
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: clock[0]))
+    race.f.write_text("a")
+    assert race.real_clock_tick() == []
+
+    def stall():
+        clock[0] += 100
+        race.f.write_text("still growing")
+    clock[0] = T0 + 1
+    race.interleave(after=stall)
+    assert race.real_clock_tick() == []         # value was seen for 1 s only
+
+
+# ---------------------------------------------------------------- fix r1: damaged path_seen
+BAD_STARTS = ["123", "abc", "", None, True, False, 0, 0.0, -1, -1e12, float("-inf"), float("inf"),
+              float("nan"), 10 ** 400, -10 ** 400, [1], {"t": 1}]
+
+
+@pytest.mark.parametrize("bad", BAD_STARTS, ids=lambda v: repr(v)[:12])
+def test_damaged_start_for_the_current_file_restarts_window(race, env, bad):
+    store, kb, runner, tmp = env
+    race.f.write_text("x")
+    store.set_extra(race.wid, {"path_seen": [*core.path_stat(str(race.f)), bad]})
+    assert race.tick(100) == []
+    assert race.start() == T0 + 100
+    assert race.tick(129) == []
+    assert race.tick(130) == [race.wid]
+
+
+@pytest.mark.parametrize("start", [int(T0), T0 - 0.5])
+def test_valid_start_is_kept(race, env, start):
+    store, kb, runner, tmp = env
+    race.f.write_text("x")
+    store.set_extra(race.wid, {"path_seen": [*core.path_stat(str(race.f)), start]})
+    assert race.tick(10) == [] and race.start() == start
+    assert race.tick(30) == [race.wid]
+
+
+@pytest.mark.parametrize("shape", [[], {}, "x", 7, [1], [1, 2]], ids=repr)
+def test_damaged_path_seen_shape_restarts_window(race, env, shape):
+    store, kb, runner, tmp = env
+    race.f.write_text("x")
+    store.set_extra(race.wid, {"path_seen": shape})
+    assert race.tick(100) == [] and race.start() == T0 + 100
+    assert race.tick(130) == [race.wid]
+
+
+# ---------------------------------------------------------------- fix r1: path_settle_s setting
+def _settle_warnings(caplog):
+    return [r for r in caplog.records if "path_settle_s" in r.getMessage()]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf"), True, False, 10 ** 400,
+                                 -10 ** 400, 10 ** 5000, "bogus", "", "nan", "inf", "-1", "1e400",
+                                 -1, -0.5, None, [5], {}],
+                         ids=lambda v: "huge" if isinstance(v, int) and abs(v) > 1e9 else repr(v))
+def test_bad_settle_setting_uses_default_and_warns_once(monkeypatch, caplog, bad):
+    monkeypatch.setattr(core, "_warned_units", set())
+    monkeypatch.setitem(hw._settings, "path_settle_s", bad)
+    with caplog.at_level("WARNING", logger="hermes_wake"):
+        assert [hw._settle_s() for _ in range(3)] == [DEFAULT_SETTLE_S] * 3
+    assert len(_settle_warnings(caplog)) == 1
+
+
+@pytest.mark.parametrize("good,want", [(0, 0.0), (0.0, 0.0), ("0", 0.0), (5, 5.0), (2.5, 2.5), ("7", 7.0)])
+def test_good_settle_setting_is_used_silently(monkeypatch, caplog, good, want):
+    monkeypatch.setattr(core, "_warned_units", set())
+    monkeypatch.setitem(hw._settings, "path_settle_s", good)
+    with caplog.at_level("WARNING", logger="hermes_wake"):
+        assert hw._settle_s() == want
+    assert not _settle_warnings(caplog)
+
+
+def test_zero_settle_still_needs_two_observations(race, env):
+    store, kb, runner, tmp = env
+    race.f.write_text("x")
+    assert core.tick(store, kb, now=T0 + 1, settle_s=0.0) == []
+    assert core.tick(store, kb, now=T0 + 1, settle_s=0.0) == [race.wid]
+
+
+class StepGate:
+    """Stands in for Watcher._stop: the thread runs exactly one loop pass per ``step()``."""
+
+    def __init__(self):
+        self.go, self.idle, self.stopped = threading.Semaphore(0), threading.Semaphore(0), False
+
+    def wait(self, timeout=None):
+        self.idle.release()
+        self.go.acquire()
+        return self.stopped
+
+    def set(self):
+        self.stopped = True
+        self.go.release()
+
+    def wait_idle(self):
+        assert self.idle.acquire(timeout=10), "watcher thread is not looping"
+
+    def step(self):
+        self.go.release()
+        self.wait_idle()
+
+
+@pytest.mark.parametrize("custom", [7, 45])         # below and above the 30 s default
+def test_registered_settle_setting_drives_the_watcher_thread(env, monkeypatch, custom):
+    """Real register() + real Watcher thread; only clock, store, kanban and loop gate are ours."""
+    store, kb, runner, tmp = env
+    clock, errors, gate = [T0], [], StepGate()
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(hw, "_settings", dict(hw._settings))
+    monkeypatch.setattr(hw, "_store", lambda: store)
+    monkeypatch.setattr(hw, "_kanban", lambda: kb)
+    # the Watcher captured both factories when it was constructed: replace those too
+    for attr, val in (("store_factory", lambda: store), ("kanban_factory", lambda: kb),
+                      ("log", errors.append), ("_stop", gate), ("_thread", None)):
+        monkeypatch.setattr(hw._watcher, attr, val)
+    monkeypatch.delenv("HERMES_WAKE_NO_WATCHER", raising=False)
+    f = tmp / "f"
+    core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)
+    f.write_text("x")
+    hw.register(SimpleNamespace(
+        get_config=lambda k, default=None: custom if k == "path_settle_s" else default,
+        register_tool=lambda **kw: None, register_hook=lambda name, fn: None))
+    thread = hw._watcher._thread
+    assert thread is not None
+    try:
+        gate.wait_idle()
+        gate.step()                                  # first sighting at T0
+        clock[0] = T0 + custom - 1
+        gate.step()
+        assert errors == [] and "complete" not in runner.actions()
+        clock[0] = T0 + custom
+        gate.step()
+        assert errors == [] and runner.actions().count("complete") == 1
+    finally:
+        gate.set()
+        thread.join(10)
+    assert not thread.is_alive()
+
+
+# ---------------------------------------------------------------- fix r1: /proc state parsing
+@pytest.mark.parametrize("state,gone", [("Z", True), ("X", True), ("x", True), ("R", False),
+                                        ("S", False), ("D", False), ("T", False), ("t", False)])
+def test_proc_state_parsing(monkeypatch, state, gone):
+    raw = f"123 (a) Z (b) {state} " + " ".join(str(n) for n in range(4, 53))   # field n holds n
+    monkeypatch.setattr(core, "Path", lambda p: SimpleNamespace(read_text=lambda: raw))
+    assert core.proc_start_time(123) == (None if gone else "22")
+    w = {"kind": "pid", "target": "123", "pid_start": "22", "created_at": T0, "max_wait_s": 3600}
+    assert core.check(w, now=T0) == ("process 123 exited" if gone else None)
