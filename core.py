@@ -214,13 +214,15 @@ def board_home() -> str:
 
 
 def sees_board_of(watch: dict, kanban: KanbanCLI) -> bool:
-    """Whether ``kanban`` reads the board this watch's card was created on.
+    """Whether ``kanban`` is known to read the board this watch's card was created on.
 
-    A watch saved by an older version does not say; it is taken to be on the current board.
+    A watch saved by an older version does not say (``board`` or ``board_home`` is absent, or not a
+    non-empty string). The settings may have changed since, so its board is unknown: never a match.
     """
+    recorded = (watch.get("board"), watch.get("board_home"))
     return (not any(os.environ.get(k, "").strip() for k in BOARD_PINS)
-            and watch.get("board", kanban.board) == kanban.board
-            and watch.get("board_home", board_home()) == board_home())
+            and all(isinstance(v, str) and v for v in recorded)
+            and recorded == (kanban.board, board_home()))
 
 
 def subscribe_args(task_id: str, origin: dict) -> list:

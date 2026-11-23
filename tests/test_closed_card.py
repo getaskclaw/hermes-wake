@@ -73,6 +73,7 @@ def due(tmp_path, monkeypatch):
     monkeypatch.setattr(core, "PATH_SETTLE_S", 0.0)
     for k in ("HERMES_KANBAN_HOME", "HERMES_KANBAN_DB", "HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT"):
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "root"))    # a real install always has a board root
     store, runner = core.Store(tmp_path / "w.db"), FakeRunner()
     kb = core.KanbanCLI(board="hermes-wake", hermes=["hermes"], runner=runner)
     f = tmp_path / "out"
@@ -232,13 +233,73 @@ def test_missing_is_not_believed_after_the_board_setting_changed(due):
 
 
 def test_watch_saved_by_an_older_version_is_handled(due):
-    """No board recorded: the current one is the only candidate."""
+    """No board recorded: the card may be on any board, so "missing" on this one proves nothing."""
     with due.store._conn() as c:
         extra = json.loads(c.execute("SELECT extra FROM watches").fetchone()[0])
         c.execute("UPDATE watches SET extra=?", (json.dumps({k: extra[k] for k in ("path_initial", "path_seen")}),))
     del due.runner.cards[due.tid]
     due.tick()
-    assert due.row()["state"] == "done" and "not delivered" in due.row()["outcome"]
+    assert due.row()["state"] == "pending" and due.row()["outcome"] is None
+
+
+def edit_extra(due, drop=(), **values):
+    with due.store._conn() as c:
+        extra = json.loads(c.execute("SELECT extra FROM watches").fetchone()[0])
+        extra = {**{k: v for k, v in extra.items() if k not in drop}, **values}
+        c.execute("UPDATE watches SET extra=?", (json.dumps(extra),))
+
+
+UNRECORDED = [("board",), ("board_home",), ("board", "board_home")]
+
+
+@pytest.mark.parametrize("drop", UNRECORDED, ids="+".join)
+def test_old_watch_survives_a_changed_board_setting(due, monkeypatch, drop):
+    """The card is still blocked on the board it was created on; only what this process reads moved."""
+    edit_extra(due, drop=drop)
+    home = core.board_home()
+    card = due.runner.cards.pop(due.tid)                    # what the board we now read answers
+    if "board" in drop:
+        due.kb.board = "renamed"
+    if "board_home" in drop:
+        monkeypatch.setenv("HERMES_KANBAN_HOME", "/elsewhere")
+    for i in range(5):
+        assert due.tick() == []
+        row = due.row()
+        assert (row["state"], row["claimed_at"], row["outcome"], row["attempts"]) == ("pending", None, None, i + 1)
+    assert due.runner.count("show") == 5 and "unknown id or terminal state" in due.row()["last_error"]
+    assert not any("not delivered" in m for m in due.log)
+    due.kb.board = "hermes-wake"
+    monkeypatch.setenv("HERMES_KANBAN_HOME", home)
+    due.runner.cards[due.tid] = card
+    assert due.tick() == [due.wid] and due.runner.cards[due.tid] == "done"
+    assert due.row()["outcome"].endswith("bytes)")          # delivered, not merely closed
+    n = due.runner.count("complete")
+    assert due.tick() == [] and due.runner.count("complete") == n
+
+
+@pytest.mark.parametrize("value", [None, "", 0, 1, True, ["hermes-wake"], {}], ids=repr)
+@pytest.mark.parametrize("field", ["board", "board_home"])
+def test_missing_is_not_believed_when_the_recorded_board_is_not_a_name(due, monkeypatch, field, value):
+    """Not even if the current one is the very same non-name (no Hermes root found: both are "")."""
+    edit_extra(due, **{field: value})
+    if field == "board":
+        due.kb.board = value
+    else:
+        monkeypatch.setattr(core, "board_home", lambda: value)
+    del due.runner.cards[due.tid]
+    due.tick()
+    assert due.row()["state"] == "pending" and due.row()["attempts"] == 1
+    assert due.runner.count("show") == 1
+
+
+@pytest.mark.parametrize("status", ["done", "archived"])
+@pytest.mark.parametrize("drop", UNRECORDED, ids="+".join)
+def test_old_watch_still_ends_when_its_card_is_closed(due, drop, status):
+    edit_extra(due, drop=drop)
+    due.runner.cards[due.tid] = status
+    assert due.tick() == [due.wid]
+    assert due.row()["state"] == "done" and f"already {status}" in due.row()["outcome"]
+    assert due.runner.count("complete") == 1 and due.log == []
 
 
 # ---------------------------------------------------------------- finish / release touch only our own claim

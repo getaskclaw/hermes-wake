@@ -75,8 +75,11 @@ the watcher looks the card up with `hermes kanban show <id> --json`. A card that
 `done` or `archived` ends the watch, and the outcome says so. A card that does not exist also
 ends it, with a logged warning that this wake was not delivered. That last answer is only
 believed on the board the card was created on; a process pinned to another board (a kanban
-worker, for example) leaves the watch to the others. If the lookup itself fails, times out or
-prints something unreadable, or the card is still open, the watch is retried.
+worker, for example) leaves the watch to the others. A watch saved by an older version does not
+record its board, so for it that answer is never believed: it is retried until its card is found
+(the `board` setting points at the card's board again) or you cancel it with `wake_list`. If the
+lookup itself fails, times out or prints something unreadable, or the card is still open, the
+watch is retried.
 
 If `systemctl` fails, times out, or prints nothing usable, the unit state counts as
 unknown and the watch keeps waiting (a warning is logged once per unit). Only a
