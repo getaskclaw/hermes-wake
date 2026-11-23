@@ -191,7 +191,8 @@ def register(ctx):
             val = ctx.get_config(key, default=_settings[key])
         except Exception:
             val = _settings[key]
-        if val is not None:
+        # An explicit null path_settle_s goes through _settle_s() like any other bad value.
+        if val is not None or key == "path_settle_s":
             _settings[key] = val
     ctx.register_tool(name="wake_me_when", toolset="hermes_wake", schema=WAKE_ME_WHEN,
                       handler=wake_me_when, description=WAKE_ME_WHEN["description"], emoji="⏰")

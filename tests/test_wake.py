@@ -352,6 +352,7 @@ def _as_chat(monkeypatch, chat, thread=""):
     monkeypatch.setattr(hw, "_getenv", lambda n, d="": m.get(n, d))
 
 
+# Must stay: with the real 30 s window no tick below could complete anything; the last assert would be vacuous.
 @tick_count_rule
 def test_wake_list_scoped_and_cancel_archives(env, monkeypatch):
     store, kb, runner, tmp = env
@@ -800,6 +801,58 @@ def test_registered_settle_setting_drives_the_watcher_thread(env, monkeypatch, c
         gate.set()
         thread.join(10)
     assert not thread.is_alive()
+
+
+# ---------------------------------------------------------------- fix r2: explicit null setting
+def test_null_settle_setting_uses_default_and_warns_once_in_the_watcher(env, monkeypatch, caplog):
+    """Real register() + real Watcher thread. A null for any other setting is still skipped."""
+    store, kb, runner, tmp = env
+    clock, errors, gate = [T0], [], StepGate()
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: clock[0]))
+    monkeypatch.setattr(core, "_warned_units", set())
+    before = {**hw._settings, "path_settle_s": 7}        # an earlier valid value must not linger
+    monkeypatch.setattr(hw, "_settings", dict(before))
+    for attr, val in (("store_factory", lambda: store), ("kanban_factory", lambda: kb),
+                      ("log", errors.append), ("_stop", gate), ("_thread", None)):
+        monkeypatch.setattr(hw._watcher, attr, val)
+    monkeypatch.delenv("HERMES_WAKE_NO_WATCHER", raising=False)
+    f = tmp / "f"
+    core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)
+    f.write_text("x")
+    with caplog.at_level("WARNING", logger="hermes_wake"):
+        hw.register(SimpleNamespace(get_config=lambda k, default=None: None,
+                                    register_tool=lambda **kw: None,
+                                    register_hook=lambda name, fn: None))
+        thread = hw._watcher._thread
+        assert thread is not None
+        try:
+            gate.wait_idle()
+            gate.step()                                  # first sighting at T0
+            clock[0] = T0 + DEFAULT_SETTLE_S - 1
+            gate.step()
+            assert errors == [] and "complete" not in runner.actions()
+            clock[0] = T0 + DEFAULT_SETTLE_S
+            gate.step()
+            assert errors == [] and runner.actions().count("complete") == 1
+        finally:
+            gate.set()
+            thread.join(10)
+    assert not thread.is_alive()
+    assert len(_settle_warnings(caplog)) == 1
+    assert {k: v for k, v in hw._settings.items() if k != "path_settle_s"} == \
+           {k: v for k, v in before.items() if k != "path_settle_s"}
+
+
+# ---------------------------------------------------------------- fix r2: mtime-only changes
+def test_mtime_only_change_restarts_window(race):
+    _write(race.f, "same", 1000)
+    assert race.tick(0) == []
+    _write(race.f, "same", 2000)                # rewritten: same size, new mtime
+    assert race.tick(20) == []
+    assert race.start() == T0 + 20
+    assert race.tick(30) == []
+    assert race.tick(49) == []
+    assert race.tick(50) == [race.wid]
 
 
 # ---------------------------------------------------------------- fix r1: /proc state parsing
