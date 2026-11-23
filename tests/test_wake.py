@@ -995,6 +995,68 @@ def test_lease_taken_over_after_an_exact_restore_leaves_the_row_alone(race, env,
         assert race.runner.actions().count("complete") == 1
 
 
+# ---------------------------------------------------------------- fix r4b: gone and back with the same ctime
+@pytest.mark.parametrize("stall", ["after-stat", "at-claim"])
+def test_stale_verdict_cannot_claim_after_the_parent_was_moved_away_and_back(env, monkeypatch, stall):
+    """A judged the old window complete, then stalled; B saw the file gone, and again with a new start.
+    Moving the parent leaves the file's own ctime alone: only the claim can tell that A's start is void."""
+    store, kb, runner, tmp = env
+    monkeypatch.setattr(core, "time", SimpleNamespace(time=lambda: T0))
+    parent, aside = tmp / "parent", tmp / "aside"
+    parent.mkdir()
+    f = parent / "out"
+    wid = core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)["watch_id"]
+    moved = SimpleNamespace(wid=wid, runner=runner,
+                            tick=lambda n: core.tick(core.Store(tmp / "w.db"), kb, now=T0 + n),
+                            start=lambda: (store.get(wid).get("path_seen") or [None] * 3)[2])
+    _write(f, "old", 1000)
+    before = core.path_stat(str(f))
+    assert moved.tick(0) == [] and moved.start() == T0
+    states = []
+
+    def other_process():
+        parent.rename(aside)
+        assert moved.tick(31) == [] and moved.start() is None
+        aside.rename(parent)
+        assert moved.tick(32) == [] and moved.start() == T0 + 32
+        assert core.path_stat(str(f)) == before                # mtime, size and ctime: nothing to see
+        states.append(store.get(wid))
+    if stall == "at-claim":
+        _at_claim(monkeypatch, other_process)
+    else:
+        real = core.path_stat
+
+        def stat(p):
+            monkeypatch.setattr(core, "path_stat", real)
+            cur = real(p)
+            other_process()
+            return cur
+        monkeypatch.setattr(core, "path_stat", stat)
+    assert moved.tick(30) == []
+    assert states and [store.get(wid)] == states               # not claimed, so not released either
+    assert "complete" not in runner.actions()
+    _full_window_then_once(moved, 32)
+
+
+def test_expired_lease_is_taken_over_by_one_process_only(race, env, monkeypatch):
+    """The claiming process died. Two others saw its lease run out; the other one claims before we do."""
+    store = env[0]
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    extra = store.get(race.wid)["_extra"]
+    assert store.claim(race.wid, "pending", None, T0 + 30, extra=extra)     # and died
+    taken = []
+
+    def other_process():
+        assert store.claim(race.wid, "claimed", T0 + 30, T0 + 331, extra=extra)
+        taken.append(store.get(race.wid))                                   # it is now in ``complete``
+    _at_claim(monkeypatch, other_process)
+    assert race.tick(332) == []
+    assert [store.get(race.wid)] == taken and "complete" not in race.runner.actions()
+    assert store.finish(race.wid, "by the other process", T0 + 331)
+    assert race.tick(700) == [] and "complete" not in race.runner.actions()
+
+
 # ---------------------------------------------------------------- fix r1: damaged path_seen
 BAD_STARTS = ["123", "abc", "", None, True, False, 0, 0.0, -1, -1e12, float("-inf"), float("inf"),
               float("nan"), 10 ** 400, -10 ** 400, [1], {"t": 1}]
