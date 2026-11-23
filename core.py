@@ -46,12 +46,22 @@ NON_MESSAGING = {"", "api_server", "cli", "codex", "desktop", "gateway", "kanban
                  "tool", "tui", "webhook"}
 CHAT_TYPES = ("dm", "group", "channel", "thread")
 CHILD_DENIED = "delegate_task child"
+CANNOT_COMPLETE = "(unknown id or terminal state)"
+CLOSED_STATES = ("done", "archived")
+MISSING = "missing"
+# Set in dispatched workers and delegated children: there the CLI may read a pinned board file
+# instead of the --board it is given.
+BOARD_PINS = ("HERMES_KANBAN_DB", "HERMES_KANBAN_TASK", "HERMES_DELEGATED_CHILD_CONTEXT")
 logger = logging.getLogger("hermes_wake")
 _warned_units: set = set()
 
 
 class KanbanError(RuntimeError):
-    pass
+    """``output``/``returncode``: what the CLI printed (stderr first, untruncated) and its exit code."""
+
+    def __init__(self, msg: str, output: str = "", returncode: Optional[int] = None):
+        super().__init__(msg)
+        self.output, self.returncode = output, returncode
 
 
 class SubagentError(KanbanError):
@@ -135,7 +145,7 @@ class KanbanCLI:
         if r.returncode != 0:
             if CHILD_DENIED in out:
                 raise SubagentError(out)
-            raise KanbanError(f"hermes kanban {args[0]} failed rc={r.returncode}: {out[:300]}")
+            raise KanbanError(f"hermes kanban {args[0]} failed rc={r.returncode}: {out[:300]}", out, r.returncode)
         return r.stdout or ""
 
     def ensure_board(self) -> None:
@@ -173,6 +183,44 @@ class KanbanCLI:
     def complete(self, task_id: str, summary: str, metadata: dict) -> None:
         self._run(["complete", task_id, "--force", "--summary", summary[:1500],
                    "--metadata", json.dumps(metadata)])
+
+    def task_status(self, task_id: str) -> Optional[str]:
+        """The card's status, None if this board says it has no such card. Raises if unknown."""
+        try:
+            out = self._run(["show", task_id, "--json"])
+        except KanbanError as exc:
+            if exc.returncode == 1 and f"no such task: {task_id}" in exc.output.splitlines():
+                return None
+            raise
+        try:
+            task = json.loads(out)["task"]
+            if task["id"] == task_id and isinstance(task["status"], str):
+                return task["status"]
+        except (ValueError, KeyError, TypeError):
+            pass
+        raise KanbanError(f"unexpected show output: {out[:200]}")
+
+
+def board_home() -> str:
+    """Where our ``hermes`` children find the boards: they inherit this process's environment."""
+    home = os.environ.get("HERMES_KANBAN_HOME", "").strip()
+    if not home:
+        try:
+            from hermes_constants import get_default_hermes_root
+        except ImportError:
+            return ""
+        home = get_default_hermes_root()
+    return os.path.realpath(os.path.expanduser(home))
+
+
+def sees_board_of(watch: dict, kanban: KanbanCLI) -> bool:
+    """Whether ``kanban`` reads the board this watch's card was created on.
+
+    A watch saved by an older version does not say; it is taken to be on the current board.
+    """
+    return (not any(os.environ.get(k, "").strip() for k in BOARD_PINS)
+            and watch.get("board", kanban.board) == kanban.board
+            and watch.get("board_home", board_home()) == board_home())
 
 
 def subscribe_args(task_id: str, origin: dict) -> list:
@@ -441,14 +489,20 @@ class Store:
                             (now, wid, prev_state, prev_claimed_at, extra, extra))
             return cur.rowcount == 1
 
-    def finish(self, wid, outcome):
+    # A claim is identified by its ``claimed_at``: a row can only be claimed again after our own
+    # release or a full lease later. False means the claim is no longer ours; nothing was written.
+    def finish(self, wid, outcome, claimed_at=None) -> bool:
         with self._conn() as c:
-            c.execute("UPDATE watches SET state='done', outcome=? WHERE id=?", (outcome, wid))
+            return c.execute("UPDATE watches SET state='done', outcome=? WHERE id=? AND state='claimed' "
+                             "AND (? IS NULL OR claimed_at=?)",
+                             (outcome, wid, claimed_at, claimed_at)).rowcount == 1
 
-    def release(self, wid, error):
+    def release(self, wid, error, claimed_at=None) -> bool:
         with self._conn() as c:
-            c.execute("UPDATE watches SET state='pending', claimed_at=NULL, last_error=?, "
-                      "attempts=attempts+1 WHERE id=?", (error[:500], wid))
+            return c.execute("UPDATE watches SET state='pending', claimed_at=NULL, last_error=?, "
+                             "attempts=attempts+1 WHERE id=? AND state='claimed' "
+                             "AND (? IS NULL OR claimed_at=?)",
+                             (error[:500], wid, claimed_at, claimed_at)).rowcount == 1
 
     def cancel(self, wid) -> bool:
         with self._conn() as c:
@@ -468,7 +522,7 @@ def _row(r) -> dict:
 # --------------------------------------------------------------------------- registration + ticks
 def register_watch(store: Store, kanban: KanbanCLI, kind: str, target: str, note: str,
                    origin: dict, max_wait_s: float, runner=subprocess.run) -> dict:
-    extra = validate_target(kind, target, runner)
+    extra = {**validate_target(kind, target, runner), "board": kanban.board, "board_home": board_home()}
     wid = store.add(kind, target, note, extra, origin, max_wait_s)
     try:
         kanban.ensure_board()
@@ -490,9 +544,27 @@ def completion_summary(w: dict, outcome: str) -> str:
             "report back in this conversation.")
 
 
+def closed_card(kanban: KanbanCLI, w: dict, exc: Exception) -> Optional[str]:
+    """Why a failed ``complete`` can never succeed: "done", "archived" or MISSING. None: retry it.
+
+    The refusal only says where to look; the card's own state decides, and a lookup that fails or
+    reads another board decides nothing.
+    """
+    if not isinstance(exc, KanbanError) or CANNOT_COMPLETE not in exc.output:
+        return None
+    try:
+        status = kanban.task_status(w["task_id"])
+    except Exception as lookup_exc:
+        logger.debug("hermes-wake: show %s failed: %s", w["task_id"], lookup_exc)
+        return None
+    if status is None:
+        return MISSING if sees_board_of(w, kanban) else None
+    return status if status in CLOSED_STATES else None
+
+
 def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=None,
          settle_s: Optional[float] = None) -> list:
-    """One pass. Returns the watch ids completed in this pass. Safe to run in many processes."""
+    """One pass. Returns the watch ids finished in this pass. Safe to run in many processes."""
     done = []
     for w in store.active(now):
         seen = w.get("path_seen")
@@ -505,18 +577,31 @@ def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=N
         if outcome is None:
             continue
         # A settled path is claimed only while the window start it was judged by is still stored.
-        if not store.claim(w["id"], w["state"], w["claimed_at"], now,
+        claimed_at = time.time() if now is None else now
+        if not store.claim(w["id"], w["state"], w["claimed_at"], claimed_at,
                            extra=w["_extra"] if w.get("path_settled") else None):
             continue          # another process got it first, or restarted the window
+        warning = None
         try:
             kanban.complete(w["task_id"], completion_summary(w, outcome),
                             {"hermes_wake": w["id"], "kind": w["kind"], "target": w["target"]})
-        except Exception as exc:  # retried on the next tick
-            store.release(w["id"], str(exc))
-            if log:
-                log(f"hermes-wake: complete {w['task_id']} failed: {exc}")
-            continue
-        store.finish(w["id"], outcome)
+        except Exception as exc:
+            card = closed_card(kanban, w, exc)
+            if card is None:  # retried on the next tick
+                store.release(w["id"], str(exc), claimed_at)
+                if log:
+                    log(f"hermes-wake: complete {w['task_id']} failed: {exc}")
+                continue
+            if card == MISSING:
+                outcome += f" (wake not delivered: card {w['task_id']} does not exist)"
+                warning = (f"hermes-wake: wake not delivered for watch {w['id']} ({w['kind']} {w['target']}): "
+                           f"card {w['task_id']} does not exist")
+            else:
+                outcome += f" (card {w['task_id']} was already {card})"
+        if not store.finish(w["id"], outcome, claimed_at):
+            continue          # our lease ran out and the watch moved on without us
+        if warning:
+            (log or logger.warning)(warning)
         done.append(w["id"])
     return done
 

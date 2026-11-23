@@ -67,7 +67,16 @@ board is shared by all profiles, as in Hermes itself, and each subscription name
 whose session asked to be woken.
 
 Completion happens at most once. The claim is a compare-and-set in SQLite, and a
-failed `complete` is released and retried on the next tick.
+failed `complete` is released and retried on the next tick. A process only ever finishes or
+releases the claim it took itself.
+
+One failure is not retried blindly. When `complete` answers "unknown id or terminal state",
+the watcher looks the card up with `hermes kanban show <id> --json`. A card that is already
+`done` or `archived` ends the watch, and the outcome says so. A card that does not exist also
+ends it, with a logged warning that this wake was not delivered. That last answer is only
+believed on the board the card was created on; a process pinned to another board (a kanban
+worker, for example) leaves the watch to the others. If the lookup itself fails, times out or
+prints something unreadable, or the card is still open, the watch is retried.
 
 If `systemctl` fails, times out, or prints nothing usable, the unit state counts as
 unknown and the watch keeps waiting (a warning is logged once per unit). Only a
@@ -139,9 +148,13 @@ boundary: the agent declares the scope itself.
 - The watcher runs only while some Hermes process with the plugin loaded is alive,
   normally the gateway. If no such process is running, the completion is late, not
   lost: it fires on the next start.
-- In one rare case a wake can fire twice. That needs a process to die after
-  `kanban complete` succeeds but before it records the result, and then a 5-minute
-  lease expires.
+- If a process dies after `kanban complete` succeeds but before it records the result,
+  the watch is taken over when its 5-minute lease expires. The board refuses to complete
+  the card a second time, so the watch ends without a second wake.
+- A process that serves several profiles from one shared (pip-installed) module
+  polls their homes one after another, so a hung `hermes` call for one of them (60 s
+  timeout each) delays the others. A plugin installed in each profile has one thread per
+  profile.
 
 ## Settings (`plugins.entries.hermes-wake.settings`)
 
@@ -155,7 +168,7 @@ boundary: the agent declares the scope itself.
 ## Disclosure
 
 - **Shell commands.** The plugin runs `hermes kanban ...` (board create, create,
-  notify-subscribe, notify-unsubscribe, complete, archive) and `systemctl [--user] show <unit>`. It runs no
+  notify-subscribe, notify-unsubscribe, complete, show, archive) and `systemctl [--user] show <unit>`. It runs no
   other commands.
 - **Reads outside its own data.** It reads `/proc/<pid>/stat` for pid watches and
   stats the given path (existence, mtime, size) for path watches.
