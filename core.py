@@ -26,7 +26,7 @@ BOARD = "hermes-wake"
 POLL_S = 15.0
 LEASE_S = 300.0          # a claim older than this is considered abandoned (process died)
 DEFAULT_MAX_WAIT_S = 24 * 3600
-PATH_SETTLE_S = 2 * POLL_S  # a path must hold the same mtime+size this long (wall clock) to fire
+PATH_SETTLE_S = 2 * POLL_S  # a path must hold mtime+size+ctime this long (wall clock) to fire
 EXITED_STATES = ("Z", "X", "x")  # /proc/<pid>/stat field 3: zombie / dead
 
 ORIGIN_ENV = {
@@ -314,7 +314,7 @@ def path_stat(target: str) -> Optional[list]:
         st = os.stat(target)
     except OSError:
         return None
-    return [st.st_mtime_ns, st.st_size]
+    return [st.st_mtime_ns, st.st_size, st.st_ctime_ns]
 
 
 def finite_number(v) -> Optional[float]:
@@ -328,9 +328,9 @@ def finite_number(v) -> Optional[float]:
     return f if math.isfinite(f) else None
 
 
-def _seen_since(seen, cur: list) -> Optional[float]:
+def _seen_since(seen, cur: Optional[list]) -> Optional[float]:
     """First-observed time if ``seen`` records the current value with a valid timestamp, else None."""
-    if not isinstance(seen, list) or len(seen) < 3 or seen[:2] != cur:
+    if not isinstance(seen, list) or len(seen) < 4 or [*seen[:2], seen[3]] != cur:
         return None
     first = finite_number(seen[2])
     return first if first is not None and first > 0 else None
@@ -341,17 +341,17 @@ def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
     """Return a human outcome string when the watched work is over, else None.
 
     Path watches may update ``watch["path_seen"]`` (persisted by ``tick``) to
-    ``[mtime_ns, size, first_seen]``: a path fires only when it is new or changed since
-    registration, a later tick sees the same mtime+size, and at least ``settle_s`` seconds
-    (default ``PATH_SETTLE_S``) of wall clock passed since that value was first observed.
+    ``[mtime_ns, size, first_seen, ctime_ns]``: a path fires only when it is new or changed since
+    registration (mtime+size), a later tick sees the same mtime+size+ctime, and at least ``settle_s``
+    seconds (default ``PATH_SETTLE_S``) of wall clock passed since that value was first observed.
     The timestamp lives in the store, so ticks from several processes share one window.
-    A legacy ``[mtime_ns, size]`` entry or an invalid timestamp counts as observed just now.
+    A shorter entry (older versions) or an invalid timestamp counts as observed just now.
 
     The clock is read on both sides of the stat: a window starts no earlier than the stat that
     opened it, and is judged by a time no later than the stat that closes it. A stall around the
-    stat is therefore not itself counted as time held still, but one in the pass that opens the
-    window can still shorten it in one case (README, limits). ``watch["path_settled"]`` is set
-    when the outcome rests on the stored window start (``tick`` then guards the claim with it).
+    stat is therefore not itself counted as time held still. A change undone in between shows only
+    in the ctime, as far as the file system keeps one (README, limits). ``watch["path_settled"]`` is
+    set when the outcome rests on the stored window start (``tick`` then guards the claim with it).
     """
     fixed = now
     clock = time.time if fixed is None else lambda: fixed
@@ -366,7 +366,7 @@ def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
         cur = path_stat(target)
         observed = clock()
         baseline = watch.get("path_initial")  # [mtime_ns, size] at registration, or None
-        if cur is not None and cur != baseline:
+        if cur is not None and cur[:2] != baseline:
             seen = watch.get("path_seen")
             first = _seen_since(seen, cur)
             if first is not None and first <= now:
@@ -374,7 +374,7 @@ def check(watch: dict, runner=subprocess.run, now: Optional[float] = None,
                     watch["path_settled"] = True
                     return f"{target} {'changed' if baseline else 'appeared'} ({cur[1]} bytes)"
             else:  # new value, legacy/invalid entry, or clock went backwards: (re)start the window
-                watch["path_seen"] = [*cur, observed]
+                watch["path_seen"] = [*cur[:2], observed, cur[2]]
         else:
             watch.pop("path_seen", None)
     elif kind == "unit":
@@ -407,7 +407,8 @@ def validate_target(kind: str, target: str, runner=subprocess.run) -> dict:
     if kind == "path":
         if not os.path.isabs(target):
             raise ValueError("path must be absolute")
-        return {"path_initial": path_stat(target)}
+        st = path_stat(target)
+        return {"path_initial": st and st[:2]}  # no ctime: a chmod alone is not a change
     raise ValueError(f"unknown kind {kind}")
 
 
@@ -585,9 +586,7 @@ def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=N
                            extra=w["_extra"] if w.get("path_settled") else None):
             continue          # another process got it first, or restarted the window
         # The claim may have waited for the database: the file must still be what was judged.
-        if w.get("path_settled") and path_stat(w["target"]) != w["path_seen"][:2]:
-            # Before anyone can claim again: the old window is void even if the old value comes back.
-            store.set_extra(w["id"], {"path_seen": None, "path_rev": uuid.uuid4().hex}, expected=w["_extra"])
+        if w.get("path_settled") and _seen_since(w["path_seen"], path_stat(w["target"])) is None:
             store.release(w["id"], f"{w['target']} changed while the watch was being claimed", claimed_at)
             continue
         warning = None

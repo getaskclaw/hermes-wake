@@ -52,9 +52,9 @@ needs code that keeps running between turns, which is what this plugin adds.
    watches every 15 s. Because the gateway loads the plugin at boot, watches
    survive a gateway restart.
 4. When the unit becomes inactive or failed (or is unloaded), the pid exits, the path
-   is created (or changed, if it already existed at registration) and its mtime and
-   size have held still for `path_settle_s` seconds (default 30 s, two polls), or
-   `max_wait_hours` runs out, the watcher atomically claims the watch and runs
+   is created (or its mtime or size changed, if it already existed at registration) and
+   its mtime, size and ctime have held still for `path_settle_s` seconds (default 30 s, two
+   polls), or `max_wait_hours` runs out, the watcher atomically claims the watch and runs
    `hermes kanban complete <id>`. The gateway's built-in kanban notifier then wakes
    the subscribed session.
 
@@ -90,15 +90,16 @@ A pid watch ends when `/proc/<pid>/stat` is gone, shows state `Z` (zombie: exite
 but not yet reaped by its parent), `X` or `x` (dead), or its start time no longer matches the one
 recorded at registration (the pid was reused).
 
-The path settle window is measured in wall-clock time from when the current mtime+size
-was first observed, and that timestamp is stored with the watch in SQLite. Several
-Hermes processes ticking the same watch therefore share one window: back-to-back ticks
-from different processes cannot declare a file "stable" within milliseconds. Watches
-saved by an older version (no timestamp), or with a non-finite, non-positive or
+The path settle window is measured in wall-clock time from when the current
+mtime+size+ctime was first observed, and that timestamp is stored with the watch in SQLite.
+Several Hermes processes ticking the same watch therefore share one window: back-to-back
+ticks from different processes cannot declare a file "stable" within milliseconds. Watches
+saved by an older version (no timestamp, or no ctime), or with a non-finite, non-positive or
 non-numeric timestamp, restart their window on the next tick. A process that stalls
 mid-tick cannot overwrite a window start another process stored in the meantime, nor
-complete the watch from a stored start that has been replaced since. A stall while a
-window is being opened can shorten it in one case (see the limits below). If the system
+complete the watch from a stored start that has been replaced since. If the file changes during
+its window and is restored with exactly the same mtime and size before the next look, only its
+ctime can show that, as far as the file system keeps one (see the limits below). If the system
 clock jumps forward, the window can be satisfied early.
 
 After an upgrade, restart every Hermes process that loads this plugin (gateway, CLI and
@@ -145,9 +146,11 @@ boundary: the agent declares the scope itself.
   returns an error.
 - `delegate_task` subagents cannot change the kanban board, so they cannot register
   wakes. The tool says so; the parent agent should make the call.
-- If a process stalls in the pass in which a path's settle window is opened (by itself or
-  by another process), and meanwhile the file changes and is then restored with exactly the
-  same mtime and size, the window can be satisfied early (known, accepted).
+- On a file system that does not maintain ctime (or only coarsely), a file that changes and is
+  then restored with exactly the same mtime and size can still be completed by its old settle
+  window.
+- Operations that only touch metadata (chmod, a new hard link, an xattr) restart the settle
+  window; if they never stop, the wake is held back until `max_wait_hours` runs out.
 - A path is looked at once more right after the claim; a write between that verdict and the
   delivery of the wake cannot be ruled out.
 - The watcher runs only while some Hermes process with the plugin loaded is alive,
@@ -168,7 +171,7 @@ boundary: the agent declares the scope itself.
 | `board` | `hermes-wake` | kanban board for parked cards |
 | `hermes_bin` | `""` | hermes executable; default `hermes` on PATH |
 | `terminal_hint` | `true` | add the hint after detached terminal commands |
-| `path_settle_s` | `30` | seconds a watched path's mtime+size must stay unchanged before it fires (2 × the 15 s poll). Must be a finite number ≥ 0; `0` means two matching observations are enough. A negative, NaN, infinite, boolean, null or non-numeric value is replaced by the default, with one warning per process |
+| `path_settle_s` | `30` | seconds a watched path's mtime+size+ctime must stay unchanged before it fires (2 × the 15 s poll). Must be a finite number ≥ 0; `0` means two matching observations are enough. A negative, NaN, infinite, boolean, null or non-numeric value is replaced by the default, with one warning per process |
 
 ## Disclosure
 
@@ -176,7 +179,7 @@ boundary: the agent declares the scope itself.
   notify-subscribe, notify-unsubscribe, complete, show, archive) and `systemctl [--user] show <unit>`. It runs no
   other commands.
 - **Reads outside its own data.** It reads `/proc/<pid>/stat` for pid watches and
-  stats the given path (existence, mtime, size) for path watches.
+  stats the given path (existence, mtime, size, ctime) for path watches.
 - **Background process.** A daemon thread polls every 15 s in each Hermes process
   that loads the plugin.
 - No network calls, no credentials, no telemetry, and it never updates itself.

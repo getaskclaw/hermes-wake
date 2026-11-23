@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -424,7 +425,7 @@ def test_path_window_shared_across_store_instances(env, monkeypatch):
     a, b = core.Store(tmp / "w.db"), core.Store(tmp / "w.db")
     assert core.tick(a, kb, now=t0) == []                     # process A: first sighting
     seen = b.get(res["watch_id"])["path_seen"]
-    assert seen[:2] == core.path_stat(str(f)) and seen[2] == t0
+    assert seen == _seen(f, t0)
     assert core.tick(b, kb, now=t0 + 0.001) == []             # process B, a millisecond later
     assert core.tick(a, kb, now=t0 + win - 0.5) == []         # still inside the window
     assert b.get(res["watch_id"])["path_seen"][2] == t0       # window start never slides
@@ -471,10 +472,10 @@ def test_legacy_path_seen_without_timestamp(env, monkeypatch):
     f = tmp / "old-format"
     res = core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)
     f.write_text("done")
-    store.set_extra(res["watch_id"], {"path_seen": core.path_stat(str(f))})  # legacy shape
+    store.set_extra(res["watch_id"], {"path_seen": core.path_stat(str(f))[:2]})  # legacy shape
     t0 = time.time()
     assert core.tick(store, kb, now=t0) == []                  # treated as just observed
-    assert store.get(res["watch_id"])["path_seen"] == [*core.path_stat(str(f)), t0]
+    assert store.get(res["watch_id"])["path_seen"] == _seen(f, t0)
     assert core.tick(store, kb, now=t0 + win - 1) == []
     assert len(core.tick(store, kb, now=t0 + win)) == 1
     # garbage in path_seen is also tolerated
@@ -489,7 +490,7 @@ def test_path_clock_backwards_restarts_window(tmp_path, monkeypatch):
     f.write_text("x")
     t0 = time.time()
     w = {"kind": "path", "target": str(f), "path_initial": None, "created_at": t0 - 10,
-         "max_wait_s": 3600, "path_seen": [*core.path_stat(str(f)), t0 + 3600]}
+         "max_wait_s": 3600, "path_seen": _seen(f, t0 + 3600)}
     assert core.check(w, now=t0) is None and w["path_seen"][2] == t0
     assert "appeared" in core.check(w, now=t0 + win)
 
@@ -525,10 +526,28 @@ def test_live_pid_with_matching_start_keeps_watching():
 T0 = 1_800_000_000.0
 
 
+def _until_ctime_moves(f, act):
+    """The ctime clock is coarse (a few ms): repeat ``act`` until it shows, a bounded number of times."""
+    before = f.stat().st_ctime_ns if f.exists() else None
+    for _ in range(200_000):
+        act()
+        if f.stat().st_ctime_ns != before:
+            return
+    pytest.fail("st_ctime_ns does not move on this file system")
+
+
 def _write(f, text, mtime):
-    """Write with a pinned mtime, so a value can be restored exactly."""
-    f.write_text(text)
-    os.utime(f, (mtime, mtime))
+    """Write with a pinned mtime, so a value can be restored exactly (except for its ctime)."""
+    def write():
+        f.write_text(text)
+        os.utime(f, (mtime, mtime))
+    _until_ctime_moves(f, write)
+
+
+def _seen(f, start):
+    """``path_seen`` as it is stored, with the window opened at ``start``."""
+    mtime, size, ctime = core.path_stat(str(f))
+    return [mtime, size, start, ctime]
 
 
 @pytest.fixture
@@ -717,13 +736,9 @@ def test_rewrite_during_the_claim_then_exact_restore_needs_a_new_window(race, en
     store = env[0]
     _write(race.f, "old", 1000)
     assert race.tick(0) == []
-    before = json.loads(store.get(race.wid)["_extra"])
     _at_claim(monkeypatch, lambda: _write(race.f, "other content", 2000))
     assert race.tick(30) == []
-    assert _released(store, race) and race.start() is None
-    after = json.loads(store.get(race.wid)["_extra"])
-    assert after.pop("path_rev") != before.pop("path_rev")
-    assert after == {**before, "path_seen": None}              # the rest of extra is kept
+    assert _released(store, race)
     _write(race.f, "old", 1000)                                # same mtime+size, before the next tick
     assert race.tick(31) == [] and race.start() == T0 + 31
     assert race.tick(45) == [] and race.tick(60) == []
@@ -787,6 +802,199 @@ def test_give_up_is_not_held_back_by_a_change_during_the_claim(race, env, monkey
     assert race.tick(3602) == [] and race.runner.actions().count("complete") == 1
 
 
+# ---------------------------------------------------------------- fix r4: ctime, changed and exactly restored
+def _change_and_restore(f):
+    """``f`` holds "old"/1000 before and after; only its ctime tells."""
+    before = core.path_stat(str(f))
+    _write(f, "other content", 2000)
+    _write(f, "old", 1000)
+    after = core.path_stat(str(f))
+    assert after[:2] == before[:2]
+
+
+def _chmod(f):
+    before = core.path_stat(str(f))
+    _until_ctime_moves(f, lambda: os.chmod(f, 0o600))
+    assert core.path_stat(str(f))[:2] == before[:2]
+
+
+def _full_window_then_once(race, start):
+    """A window opens at ``start`` and is held for all of it; the watch then completes exactly once."""
+    assert race.tick(start) == [] and race.start() == T0 + start
+    assert race.tick(start + 15) == [] and race.tick(start + 29) == []
+    assert "complete" not in race.runner.actions() and race.start() == T0 + start
+    assert race.tick(start + 30) == [race.wid]
+    assert race.tick(start + 31) == [] and race.runner.actions().count("complete") == 1
+
+
+def test_path_stat_and_stored_shapes(race, env):
+    race.f.write_text("x")
+    st = os.stat(race.f)
+    assert core.path_stat(str(race.f)) == [st.st_mtime_ns, st.st_size, st.st_ctime_ns]
+    assert race.tick(0) == []
+    assert env[0].get(race.wid)["path_seen"] == [st.st_mtime_ns, st.st_size, T0, st.st_ctime_ns]
+    assert core.validate_target("path", str(race.f)) == {"path_initial": [st.st_mtime_ns, st.st_size]}
+    race.f.unlink()
+    assert core.path_stat(str(race.f)) is None
+    assert core.validate_target("path", str(race.f)) == {"path_initial": None}
+
+
+@pytest.mark.parametrize("act", [_change_and_restore, _chmod], ids=["restored", "metadata"])
+def test_change_during_the_claim_is_seen_by_ctime_alone(race, env, monkeypatch, act):
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    _at_claim(monkeypatch, lambda: act(race.f))
+    assert race.tick(30) == []
+    assert _released(env[0], race) and "complete" not in race.runner.actions()
+    _full_window_then_once(race, 31)
+
+
+def test_failed_release_then_exact_restore_needs_a_new_window(race, env, monkeypatch):
+    """The database turns read-only in our claim; another Store takes the watch over after the lease."""
+    store = env[0]
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    extra = store.get(race.wid)["_extra"]
+    real = core.Store.claim
+
+    def read_only(self):
+        c = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, isolation_level=None)
+        c.row_factory = sqlite3.Row
+        return c
+
+    def claim(self, *a, **kw):
+        assert real(self, *a, **kw)
+        _write(race.f, "other content", 2000)
+        monkeypatch.setattr(self, "_conn", lambda: read_only(self))    # this Store only
+        return True
+    monkeypatch.setattr(core.Store, "claim", claim)
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        race.tick(30)
+    monkeypatch.setattr(core.Store, "claim", real)
+    w = store.get(race.wid)
+    assert (w["state"], w["claimed_at"], w["attempts"], w["_extra"]) == ("claimed", T0 + 30, 0, extra)
+    _write(race.f, "old", 1000)
+    assert race.tick(330) == []                                        # still leased to us
+    _full_window_then_once(race, 331)
+
+
+@pytest.mark.parametrize("stall", ["stat", "write"])
+def test_stall_while_opening_a_window_then_exact_restore(race, monkeypatch, stall):
+    """The opening pass stalls after its stat, or on its database write; the file moves and comes back."""
+    _write(race.f, "old", 1000)
+    if stall == "stat":
+        race.interleave(after=lambda: _change_and_restore(race.f))
+    else:
+        real = core.Store.set_extra
+
+        def set_extra(self, *a, **kw):
+            monkeypatch.setattr(core.Store, "set_extra", real)
+            _change_and_restore(race.f)
+            return real(self, *a, **kw)
+        monkeypatch.setattr(core.Store, "set_extra", set_extra)
+    assert race.tick(0) == [] and race.start() == T0                   # stored, but for the older ctime
+    _full_window_then_once(race, 30)
+
+
+def test_stall_while_another_process_opens_the_window_then_exact_restore(race):
+    _write(race.f, "old", 1000)
+
+    def other_process():
+        assert race.tick(5) == [] and race.start() == T0 + 5
+        _change_and_restore(race.f)
+    race.interleave(after=other_process)
+    assert race.tick(0) == [] and race.start() == T0 + 5               # our own start was dropped
+    _full_window_then_once(race, 35)
+
+
+def test_metadata_only_change_restarts_the_window(race):
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    _chmod(race.f)
+    _full_window_then_once(race, 20)
+
+
+def test_steady_metadata_changes_hold_the_wake_back_until_the_give_up(race, env):
+    _write(race.f, "old", 1000)
+    for n in range(0, 3600, 300):
+        _chmod(race.f)
+        assert race.tick(n) == [] and race.start() == T0 + n
+    _chmod(race.f)
+    assert race.tick(3601) == [race.wid]
+    assert "gave up" in env[0].get(race.wid)["outcome"]
+
+
+def test_metadata_only_change_of_an_existing_file_is_not_a_change(env):
+    store, kb, runner, tmp = env
+    f = tmp / "existing"
+    _write(f, "old", 1000)
+    wid = core.register_watch(store, kb, "path", str(f), "", ORIGIN, 3600)["watch_id"]
+    assert store.get(wid)["path_initial"] == core.path_stat(str(f))[:2]
+    t0 = time.time()
+    for n in (0, 30, 60):
+        _chmod(f)
+        assert core.tick(store, kb, now=t0 + n) == [] and "path_seen" not in store.get(wid)
+    _write(f, "fresh content", 2000)
+    assert core.tick(store, kb, now=t0 + 90) == [] and core.tick(store, kb, now=t0 + 119) == []
+    assert core.tick(store, kb, now=t0 + 120) == [wid]
+    assert "changed (13 bytes)" in store.get(wid)["outcome"] and runner.actions().count("complete") == 1
+
+
+@pytest.mark.parametrize("row", [
+    lambda m, s, c: [m, s],
+    lambda m, s, c: [m, s, T0],                                        # saved before ctime was recorded
+    lambda m, s, c: [m, s, T0, None],
+    lambda m, s, c: [m, s, T0, c - 1],
+    lambda m, s, c: [m, s, T0, c + 1],
+    lambda m, s, c: [m, s, T0, str(c)],
+    lambda m, s, c: [m, s, c, T0],
+    lambda m, s, c: [m - 1, s, T0, c],
+    lambda m, s, c: [m, s + 1, T0, c],
+], ids=["two", "three", "null", "older", "newer", "text", "swapped", "mtime", "size"])
+def test_stored_row_that_does_not_match_in_full_restarts_the_window(race, env, row):
+    race.f.write_text("x")
+    env[0].set_extra(race.wid, {"path_seen": row(*core.path_stat(str(race.f)))})
+    _full_window_then_once(race, 100)
+    assert env[0].get(race.wid)["path_seen"] == _seen(race.f, T0 + 100)
+
+
+@pytest.mark.parametrize("ending", ["finish", "release"])
+@pytest.mark.parametrize("row", ["judged-anew", "as-stored"])
+@pytest.mark.parametrize("look", ["before-restore", "after-restore"])
+def test_lease_taken_over_after_an_exact_restore_leaves_the_row_alone(race, env, monkeypatch, look, row, ending):
+    """We stall in the second look past our lease. The file is back as it was when another process takes
+    the watch over, after a window of its own or (``as-stored``) without writing a new start first."""
+    store = env[0]
+    _write(race.f, "old", 1000)
+    assert race.tick(0) == []
+    taken = []
+
+    def other_process():
+        _write(race.f, "old", 1000)
+        if row == "judged-anew":
+            assert race.tick(331) == [] and race.start() == T0 + 331
+        w = store.get(race.wid)
+        assert store.claim(race.wid, "claimed", T0 + 30, T0 + 361, extra=w["_extra"])
+        taken.append(store.get(race.wid))
+
+    def at_claim():
+        _write(race.f, "other content", 2000)
+        race.interleave(**{"after" if look == "before-restore" else "before": other_process})
+    _at_claim(monkeypatch, at_claim)
+    assert race.tick(30) == []
+    assert [store.get(race.wid)] == taken and "complete" not in race.runner.actions()
+    if ending == "finish":
+        assert store.finish(race.wid, "by the other process", T0 + 361)
+        assert race.tick(700) == [] and "complete" not in race.runner.actions()
+        return
+    assert store.release(race.wid, "db locked", T0 + 361)
+    if row == "as-stored":
+        _full_window_then_once(race, 362)                              # the old start does not count
+    else:
+        assert race.tick(362) == [race.wid] and race.tick(363) == []   # its own window was full
+        assert race.runner.actions().count("complete") == 1
+
+
 # ---------------------------------------------------------------- fix r1: damaged path_seen
 BAD_STARTS = ["123", "abc", "", None, True, False, 0, 0.0, -1, -1e12, float("-inf"), float("inf"),
               float("nan"), 10 ** 400, -10 ** 400, [1], {"t": 1}]
@@ -796,7 +1004,7 @@ BAD_STARTS = ["123", "abc", "", None, True, False, 0, 0.0, -1, -1e12, float("-in
 def test_damaged_start_for_the_current_file_restarts_window(race, env, bad):
     store, kb, runner, tmp = env
     race.f.write_text("x")
-    store.set_extra(race.wid, {"path_seen": [*core.path_stat(str(race.f)), bad]})
+    store.set_extra(race.wid, {"path_seen": _seen(race.f, bad)})
     assert race.tick(100) == []
     assert race.start() == T0 + 100
     assert race.tick(129) == []
@@ -807,7 +1015,7 @@ def test_damaged_start_for_the_current_file_restarts_window(race, env, bad):
 def test_valid_start_is_kept(race, env, start):
     store, kb, runner, tmp = env
     race.f.write_text("x")
-    store.set_extra(race.wid, {"path_seen": [*core.path_stat(str(race.f)), start]})
+    store.set_extra(race.wid, {"path_seen": _seen(race.f, start)})
     assert race.tick(10) == [] and race.start() == start
     assert race.tick(30) == [race.wid]
 
