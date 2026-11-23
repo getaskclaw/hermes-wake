@@ -1,10 +1,12 @@
 """hermes-wake core: persistent watch store, completion conditions, kanban CLI bridge, watcher.
 
-No Hermes imports here, so the module is unit-testable on its own. Kanban is driven only
-through the documented ``hermes kanban`` CLI (user-guide/features/kanban.md).
+The only Hermes import is the public ``hermes_constants`` (which home is this?), and it is optional,
+so the module is unit-testable on its own. Kanban is driven only through the documented
+``hermes kanban`` CLI (user-guide/features/kanban.md).
 """
 from __future__ import annotations
 
+import contextvars
 import json
 import logging
 import math
@@ -54,6 +56,45 @@ class KanbanError(RuntimeError):
 
 class SubagentError(KanbanError):
     pass
+
+
+# --------------------------------------------------------------------------- Hermes homes
+# One process may serve several profiles, each with its own home and its own watches.db. The active
+# home is a context variable that a new thread does not inherit, so the watcher remembers every home
+# it was started in or asked to watch in, and enters each one to poll it. Used as an ordered set.
+_homes: dict = {}
+
+
+def current_home() -> str:
+    """Real path of the Hermes home this context runs in, "" outside a Hermes install."""
+    try:
+        from hermes_constants import get_hermes_home
+    except ImportError:
+        return ""
+    return os.path.realpath(get_hermes_home())
+
+
+def process_home() -> str:
+    """The home of the process itself: what a context with no override resolves."""
+    return contextvars.Context().run(current_home)
+
+
+def remember_home() -> None:
+    _homes[current_home()] = None
+
+
+def enter_home(home: str) -> bool:
+    """Make ``home`` the current home of this context. The process's own home needs no override.
+
+    False if the home is gone: polling a deleted profile would create its directory again.
+    """
+    if not home or home == current_home():
+        return True
+    if not os.path.isdir(home):
+        return False
+    from hermes_constants import set_hermes_home_override
+    set_hermes_home_override(home)
+    return True
 
 
 # --------------------------------------------------------------------------- origin
@@ -437,6 +478,7 @@ def register_watch(store: Store, kanban: KanbanCLI, kind: str, target: str, note
         store.delete(wid)
         raise
     store.set_task(wid, tid)
+    remember_home()
     return {"watch_id": wid, "kanban_task": tid, "board": kanban.board}
 
 
@@ -480,7 +522,10 @@ def tick(store: Store, kanban: KanbanCLI, runner=subprocess.run, now=None, log=N
 
 
 class Watcher:
-    """Daemon thread that runs ``tick`` every POLL_S seconds in whatever process loaded the plugin."""
+    """Daemon thread that runs ``tick`` every POLL_S seconds in whatever process loaded the plugin.
+
+    Each pass ticks every remembered home in turn; the factories and ``settle_s`` run inside it.
+    """
 
     def __init__(self, store_factory, kanban_factory, interval=POLL_S, log=None,
                  settle_s: "Optional[float | Callable[[], float]]" = None):
@@ -492,6 +537,8 @@ class Watcher:
         self._stop = threading.Event()
 
     def start(self):
+        """Also remembers the caller's home, whether or not the thread is already running."""
+        remember_home()
         with self._lock:
             if self._thread and self._thread.is_alive():
                 return
@@ -503,9 +550,17 @@ class Watcher:
 
     def _loop(self):
         while not self._stop.wait(self.interval):
-            try:
-                settle = self.settle_s() if callable(self.settle_s) else self.settle_s
-                tick(self.store_factory(), self.kanban_factory(), log=self.log, settle_s=settle)
-            except Exception as exc:  # never kill the thread
-                if self.log:
-                    self.log(f"hermes-wake: tick failed: {exc}")
+            homes = list(_homes) or [""]
+            for home in homes:
+                try:
+                    # A fresh context per home: nothing of one profile can reach the next.
+                    contextvars.Context().run(self._tick_home, home)
+                except Exception as exc:  # never kill the thread, nor hold up the other homes
+                    if self.log:
+                        where = f" in {home}" if len(homes) > 1 else ""
+                        self.log(f"hermes-wake: tick failed{where}: {exc}")
+
+    def _tick_home(self, home):
+        if enter_home(home):
+            settle = self.settle_s() if callable(self.settle_s) else self.settle_s
+            tick(self.store_factory(), self.kanban_factory(), log=self.log, settle_s=settle)

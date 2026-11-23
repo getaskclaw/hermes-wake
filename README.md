@@ -58,6 +58,14 @@ needs code that keeps running between turns, which is what this plugin adds.
    `hermes kanban complete <id>`. The gateway's built-in kanban notifier then wakes
    the subscribed session.
 
+One gateway process can serve several profiles. Each profile keeps its watches in its own
+home, and the watcher polls every home the process loaded the plugin for (Hermes calls the
+plugin's `register()` once per home, at boot) or took a `wake_me_when` call from, and no
+other. A home whose database cannot be opened is logged and skipped for that pass; the others
+are still polled. Settings, `wake_list` and cancelling stay inside one profile. The kanban
+board is shared by all profiles, as in Hermes itself, and each subscription names the profile
+whose session asked to be woken.
+
 Completion happens at most once. The claim is a compare-and-set in SQLite, and a
 failed `complete` is released and retried on the next tick.
 
